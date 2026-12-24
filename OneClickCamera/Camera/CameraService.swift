@@ -217,8 +217,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
                 }
-                if device.isExposureTargetBiasSupported {
-                    device.setExposureTargetBias(bias, completionHandler: nil)
+                if !setExposureBiasIfSupported(bias, device: device) {
+                    warnings.append("当前镜头不支持曝光补偿，已忽略 EV \(bias)")
                 }
                 let sampledISO = clamp(device.iso, caps.isoMin, caps.isoMax)
                 let targetISO = clampISO(sampledISO, preset: preset, caps: caps)
@@ -245,9 +245,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 } else {
                     warnings.append("当前镜头不支持连续自动曝光")
                 }
-                if device.isExposureTargetBiasSupported {
-                    device.setExposureTargetBias(bias, completionHandler: nil)
-                } else {
+                if !setExposureBiasIfSupported(bias, device: device) {
                     warnings.append("当前镜头不支持曝光补偿，已忽略 EV \(bias)")
                 }
                 lastApplied = AppliedExposure(
@@ -311,6 +309,15 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
     private func clamp(_ x: Float, _ lo: Float, _ hi: Float) -> Float {
         min(max(x, lo), hi)
+    }
+
+    /// AVCaptureDevice 没有 isExposureTargetBiasSupported；以支持区间判断能力并限幅。
+    private func setExposureBiasIfSupported(_ bias: Float, device: AVCaptureDevice) -> Bool {
+        let lo = device.minExposureTargetBias
+        let hi = device.maxExposureTargetBias
+        guard lo < hi else { return false }
+        device.setExposureTargetBias(clamp(bias, lo, hi), completionHandler: nil)
+        return true
     }
 
     private func clampISO(_ value: Float, preset: Preset, caps: DeviceCapabilities) -> Float {
