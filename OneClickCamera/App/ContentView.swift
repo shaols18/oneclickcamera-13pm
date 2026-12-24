@@ -48,7 +48,7 @@ struct GridOverlay: View {
                     p.addLine(to: CGPoint(x: w, y: y))
                 }
             }
-            .stroke(Color.white.opacity(0.22), lineWidth: 0.6)
+            .stroke(Color.white.opacity(0.26), lineWidth: 0.7)
         }
     }
 }
@@ -85,11 +85,6 @@ struct ContentView: View {
             PreviewView(layer: camera.previewLayer)
                 .ignoresSafeArea()
 
-            if showGrid {
-                GridOverlay()
-                    .allowsHitTesting(false)
-            }
-
             // 上下渐变，让白色控件在亮画面下也看得清
             VStack(spacing: 0) {
                 LinearGradient(colors: [.black.opacity(0.6), .clear],
@@ -102,6 +97,11 @@ struct ContentView: View {
             }
             .allowsHitTesting(false)
             .ignoresSafeArea()
+
+            if showGrid {
+                GridOverlay()
+                    .allowsHitTesting(false)
+            }
 
             // 顶部：场景点开选择 + 实时参数
             VStack(spacing: 8) {
