@@ -310,7 +310,7 @@ struct ContentView: View {
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.primary)
                                     Text(String(format: "EV %+.1f · %@", p.evBias,
-                                                p.usesSpeedQuality ? "速度优先" : "系统多帧"))
+                                                p.usesSpeedQuality ? "速度优先" : ((p.nightStackFrames ?? 1) > 1 ? "\(p.nightStackFrames ?? 1)帧降噪" : "高质量单帧")))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                 }

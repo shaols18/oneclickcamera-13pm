@@ -73,6 +73,7 @@ struct Preset: Codable, Identifiable {
     let focus: String?
     let format: String?
     let evBias: Double
+    let nightStackFrames: Int?
     let evDeltaFromF178: Double?
     let tuning: String?
     let note: String?
@@ -89,6 +90,7 @@ struct Preset: Codable, Identifiable {
         case qualityPrioritization = "quality_prioritization"
         case wbKelvin = "wb_kelvin"
         case evBias = "ev_bias"
+        case nightStackFrames = "night_stack_frames"
         case evDeltaFromF178 = "ev_delta_from_f1_78"
         case deviceNote = "device_note"
         case supportRequired = "support_required"
@@ -201,8 +203,8 @@ enum PresetValidation {
     static func issues(for preset: Preset, caps: DeviceCapabilities) -> [String] {
         var out: [String] = []
 
-        if !caps.supportsCustomWBGains {
-            out.append("当前实体镜头不支持自定义白平衡增益锁定")
+        if preset.wbKelvin.mode == "manual" && !caps.supportsCustomWBGains {
+            out.append("当前实体镜头不支持自定义白平衡增益锁定，已用自动白平衡")
         }
         if preset.wantsProRAW && !caps.supportsProRAW {
             out.append("当前镜头/格式不支持 ProRAW，已降级 HEIF")
