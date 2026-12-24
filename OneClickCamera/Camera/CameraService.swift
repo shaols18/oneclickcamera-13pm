@@ -166,15 +166,14 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     func capabilities() -> DeviceCapabilities? {
         guard let device = videoInput?.device else { return nil }
         let fmt = device.activeFormat
-        let isoRange = fmt.isoRange
         let minShutter = CMTimeGetSeconds(fmt.minExposureDuration)
         let maxShutter = CMTimeGetSeconds(fmt.maxExposureDuration)
         return DeviceCapabilities(
             model: UIDevice.current.model,
             iosVersion: UIDevice.current.systemVersion,
             lens: activeLens,
-            isoMin: isoRange.minValue,
-            isoMax: isoRange.maxValue,
+            isoMin: fmt.minISO,
+            isoMax: fmt.maxISO,
             shutterMinSeconds: minShutter,
             shutterMaxSeconds: maxShutter,
             maxWhiteBalanceGain: device.maxWhiteBalanceGain,
@@ -389,8 +388,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                                  didFinishProcessingPhoto photo: AVCapturePhoto,
                                  error: Error?) {
         Task { @MainActor in
-            let record = self.pendingSettings[photo.uniqueID]
-            self.pendingSettings.removeValue(forKey: photo.uniqueID)
+            let requestID = photo.resolvedSettings.uniqueID
+            let record = self.pendingSettings[requestID]
+            self.pendingSettings.removeValue(forKey: requestID)
             if let error = error {
                 self.statusText = "拍摄失败：\(error.localizedDescription)"
                 return
