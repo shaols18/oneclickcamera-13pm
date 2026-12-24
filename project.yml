@@ -29,6 +29,7 @@ targets:
       - path: OneClickCamera/App
       - path: OneClickCamera/Camera
       - path: OneClickCamera/Resources
+      - path: OneClickCamera/Assets.xcassets
     info:
       path: OneClickCamera/Info.plist
       properties:
@@ -47,6 +48,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.oneclickcamera.app
         PRODUCT_NAME: OneClickCamera
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     dependencies:
       # XcodeGen 据此给主 App 添加 Embed App Extensions 构建阶段
       - target: OneClickWidget

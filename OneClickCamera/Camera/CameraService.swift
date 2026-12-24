@@ -186,11 +186,11 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
     /// - Returns: 降级/提示信息（空数组表示完全按预设生效）
     @discardableResult
-    func applyPreset(_ preset: Preset, evDelta: Double = 0.0) -> [String] {
+    func applyPreset(_ preset: Preset, evDelta: Double = 0.0, respectPresetLens: Bool = true) -> [String] {
         activePreset = preset
         var warnings: [String] = []
 
-        let wantedLens = preset.defaultLens
+        let wantedLens = respectPresetLens ? preset.defaultLens : activeLens
         if activeLens != wantedLens {
             if !switchLens(wantedLens) {
                 warnings.append("\(wantedLens.label) 不可用，已沿用 \(activeLens.label)")
@@ -343,8 +343,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             statusText = "请先选择一个场景预设"
             return
         }
-        // 真手动场景每次拍摄重新采样曝光，避免沿用上一帧ISO。
-        applyPreset(preset, evDelta: evDelta)
+        // 真手动场景每次拍摄重新采样曝光，避免沿用上一帧ISO；不覆盖用户手动选的实体镜头。
+        applyPreset(preset, evDelta: evDelta, respectPresetLens: false)
 
         let settings: AVCapturePhotoSettings
         if preset.wantsProRAW && !preset.usesSpeedQuality && photoOutput.isAppleProRAWEnabled,
