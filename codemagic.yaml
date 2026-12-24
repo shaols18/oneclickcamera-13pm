@@ -1,0 +1,51 @@
+workflows:
+  ios-unsigned:
+    name: OneClickCamera 13PM unsigned IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        XCODE_PROJECT: OneClickCamera.xcodeproj
+        XCODE_SCHEME: OneClickCamera
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate Xcode project
+        script: xcodegen generate
+      - name: Build unsigned archive
+        script: |
+          set +e
+          xcodebuild -project "$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$CM_BUILD_DIR/build/OneClickCamera.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            EXPANDED_CODE_SIGN_IDENTITY="" \
+            archive 2>&1 | tee "$CM_BUILD_DIR/build/xcodebuild.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            grep -n -E "error:|error;|fatal error|The following build commands failed" "$CM_BUILD_DIR/build/xcodebuild.log" | head -100
+          fi
+          exit "$status"
+      - name: Pack unsigned IPA
+        script: |
+          APP="$CM_BUILD_DIR/build/OneClickCamera.xcarchive/Products/Applications/OneClickCamera.app"
+          test -d "$APP" || { echo "ERROR: $APP not found"; exit 1; }
+          find "$APP" -maxdepth 3 | head -40
+          if [ -d "$APP/PlugIns/OneClickWidget.appex" ]; then
+            echo "Widget extension embedded OK"
+          else
+            echo "WARNING: Widget extension not embedded"
+          fi
+          mkdir -p "$CM_BUILD_DIR/build/Payload"
+          cp -R "$APP" "$CM_BUILD_DIR/build/Payload/"
+          cd "$CM_BUILD_DIR/build"
+          zip -qry OneClickCamera-unsigned.ipa Payload
+          ls -lh OneClickCamera-unsigned.ipa
+    artifacts:
+      - build/OneClickCamera-unsigned.ipa
+      - build/xcodebuild.log
