@@ -374,7 +374,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             evBias: lastApplied?.evBias ?? preset.evBias,
             userEVDelta: evDelta,
             qualityPrioritization: preset.usesSpeedQuality ? "speed" : "balanced",
-            proRAW: settings.rawPixelFormatType != nil && preset.wantsProRAW,
+            proRAW: settings.rawPhotoPixelFormatType != 0 && preset.wantsProRAW,
             fallbackReason: lastWarnings.joined(separator: " | ")
         )
         pendingSettings[settings.uniqueID] = record
