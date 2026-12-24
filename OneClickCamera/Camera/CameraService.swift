@@ -18,7 +18,7 @@ struct CaptureRecord: Codable {
     let evBias: Double
     let userEVDelta: Double
     let qualityPrioritization: String
-    let proRAW: Bool
+    var proRAW: Bool
     let fallbackReason: String
     var userRating: Int?
     var deleted: Bool?
