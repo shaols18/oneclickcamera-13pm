@@ -1,0 +1,7 @@
+# XcodeGen 生成的工程不提交；由 GitHub Actions 现场生成
+*.xcodeproj/
+*.xcworkspace/
+build/
+.DS_Store
+*.ipa
+*.xcarchive

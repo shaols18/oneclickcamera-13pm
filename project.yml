@@ -1,0 +1,68 @@
+# XcodeGen 规格：不提交 .xcodeproj，由 GitHub Actions 生成工程。
+# 固定 Bundle ID：com.oneclickcamera.app —— 免费 Apple ID 每 7 天续签时必须保持一致，
+# 否则会生成第二个 App 图标并丢失手机上的标定数据。
+name: OneClickCamera
+options:
+  bundleIdPrefix: com.oneclickcamera
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_STYLE: Manual
+    ENABLE_BITCODE: NO
+    CLANG_ENABLE_MODULES: YES
+    SWIFT_EMIT_LOC_STRINGS: NO
+
+targets:
+  OneClickCamera:
+    type: application
+    platform: iOS
+    sources:
+      - path: OneClickCamera/App
+      - path: OneClickCamera/Camera
+      - path: OneClickCamera/Resources
+    info:
+      path: OneClickCamera/Info.plist
+      properties:
+        CFBundleDisplayName: 一键拍照 13PM
+        CFBundleShortVersionString: "0.1.0"
+        CFBundleVersion: "1"
+        NSCameraUsageDescription: "用于一键套用场景参数并拍照，照片仅保存在本机相册，不上传网络。"
+        NSPhotoLibraryAddUsageDescription: "用于把拍摄的照片保存到相册，不读取其余照片。"
+        NSPhotoLibraryUsageDescription: "用于把拍摄的照片保存到相册。"
+        NSMicrophoneUsageDescription: "演唱会视频录制需要麦克风权限（仅录像时使用）。"
+        UILaunchScreen: {}
+        CFBundleURLTypes:
+          - CFBundleURLSchemes:
+              - oneclickcamera
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.oneclickcamera.app
+        PRODUCT_NAME: OneClickCamera
+    dependencies:
+      # XcodeGen 据此给主 App 添加 Embed App Extensions 构建阶段
+      - target: OneClickWidget
+
+  OneClickWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: OneClickCamera/Widget
+    info:
+      path: OneClickCamera/Widget/Info.plist
+      properties:
+        CFBundleDisplayName: 一键拍照小组件
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.oneclickcamera.app.widget
+        PRODUCT_NAME: OneClickWidget
