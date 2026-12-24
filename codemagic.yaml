@@ -16,6 +16,7 @@ workflows:
       - name: Build unsigned archive
         script: |
           set +e
+          mkdir -p "$CM_BUILD_DIR/build"
           xcodebuild -project "$XCODE_PROJECT" \
             -scheme "$XCODE_SCHEME" \
             -configuration Release \
