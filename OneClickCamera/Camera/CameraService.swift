@@ -87,6 +87,12 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     @Published var volumeKeyShutter = false
     @Published var nightStackOverride: Int? = nil   // nil = 跟随场景；1/3/5 = 手动指定降噪帧数
 
+    // 人像景深与美颜
+    @Published var portraitBlur: PortraitBlurLevel = .medium
+    @Published var beautyStrength: Double = 0.3
+    @Published private(set) var lastPortraitSource: PortraitSource?
+    @Published private(set) var isPortraitRendering = false
+
     private var hasManualFocusPoint = false
     private var lastEVDelta: Double = 0
     private var volumeObservation: NSKeyValueObservation?
@@ -161,6 +167,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         session.addOutput(photoOutput)
 
         photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
+        photoOutput.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliverySupported
         photoOutput.maxPhotoQualityPrioritization = .quality
 
         session.commitConfiguration()
@@ -341,10 +348,10 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         } catch {
             statusText = "锁定曝光失败：\(error.localizedDescription)"
         }
+        focusLockState = .locked
         if indicatorAt != nil || devicePoint != nil {
             showFocusIndicator(indicatorAt ?? devicePoint!)
         }
-        focusLockState = .locked
         statusText = "曝光/自动锁定（点按画面解除）"
     }
 
@@ -371,11 +378,18 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     private func showFocusIndicator(_ point: CGPoint) {
         focusIndicator = point
         focusIndicatorResetWorkItem?.cancel()
+        guard focusLockState != .locked else { return }
         let item = DispatchWorkItem { [weak self] in
             Task { @MainActor in self?.focusIndicator = nil }
         }
         focusIndicatorResetWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: item)
+    }
+
+    /// 拖动对焦框旁的调亮滑条时刷新自动隐藏计时
+    func keepFocusIndicatorVisible() {
+        guard let pt = focusIndicator else { return }
+        showFocusIndicator(pt)
     }
 
     /// 取景页 EV 快速微调：只改曝光补偿，不重设 exposureMode，避免打断 AE 收敛。
@@ -393,6 +407,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     }
 
     // MARK: 能力读取
+
+    var supportsDepthData: Bool { photoOutput.isDepthDataDeliverySupported }
 
     func capabilities() -> DeviceCapabilities? {
         guard let device = videoInput?.device else { return nil }
@@ -439,6 +455,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             return lastWarnings
         }
         warnings.append(contentsOf: PresetValidation.issues(for: preset, caps: caps))
+        if preset.id == "portrait_bokeh_beauty" && !photoOutput.isDepthDataDeliverySupported {
+            warnings.append("当前设备不支持深度图采集，人像虚化将退化为原图")
+        }
 
         do {
             try device.lockForConfiguration()
@@ -688,11 +707,12 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         }
         prepareCaptureExposure(preset, evDelta: evDelta)
 
-        // 连拍用原始单帧，不做 App 内多帧叠加，避免拖影与等待
-        let frames = burst || preset.usesSpeedQuality || preset.wantsProRAW
+        // 人像虚化需单帧 + 深度图；连拍/运动/ProRAW 同样固定单帧
+        let isPortrait = preset.id == "portrait_bokeh_beauty"
+        let frames = burst || isPortrait || preset.usesSpeedQuality || preset.wantsProRAW
             ? 1
             : max(1, min(5, nightStackOverride ?? preset.nightStackFrames ?? 1))
-        let useProRAW = frames == 1 && preset.wantsProRAW && aspectRatio == .fourThree
+        let useProRAW = !isPortrait && frames == 1 && preset.wantsProRAW && aspectRatio == .fourThree
         let settings: AVCapturePhotoSettings
         if useProRAW,
            photoOutput.isAppleProRAWEnabled,
@@ -709,6 +729,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         let flash: AVCaptureDevice.FlashMode = frames > 1 || burst ? .off : flashMode
         settings.flashMode = flash
         settings.photoQualityPrioritization = preset.usesSpeedQuality ? .speed : .quality
+        if isPortrait && photoOutput.isDepthDataDeliveryEnabled {
+            settings.isDepthDataDeliveryEnabled = true
+        }
 
         let record = CaptureRecord(
             timestamp: ISO8601DateFormatter().string(from: Date()),
@@ -750,12 +773,11 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     }
 
     /// 按画幅中心裁剪（4:3 不处理）
-    private func applyAspect(_ data: Data, isRaw: Bool) -> Data {
-        guard aspectRatio != .fourThree, !isRaw,
-              let image = UIImage(data: data) else { return data }
+    static func cropImage(_ image: UIImage, aspect: PhotoAspect) -> UIImage {
+        guard aspect != .fourThree else { return image }
         let w = image.size.width
         let h = image.size.height
-        let target = aspectRatio.ratio
+        let target = aspect.ratio
         let cropW: CGFloat
         let cropH: CGFloat
         if w / h > target {
@@ -768,10 +790,15 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         let rect = CGRect(x: (w - cropW) / 2, y: (h - cropH) / 2, width: cropW, height: cropH)
         let format = UIGraphicsImageRendererFormat()
         format.opaque = true
-        let rendered = UIGraphicsImageRenderer(size: rect.size, format: format).image { _ in
+        return UIGraphicsImageRenderer(size: rect.size, format: format).image { _ in
             image.draw(at: CGPoint(x: -rect.origin.x, y: -rect.origin.y))
         }
-        return rendered.jpegData(compressionQuality: 0.96) ?? data
+    }
+
+    private func applyAspect(_ data: Data, isRaw: Bool) -> Data {
+        guard aspectRatio != .fourThree, !isRaw,
+              let image = UIImage(data: data) else { return data }
+        return Self.cropImage(image, aspect: aspectRatio).jpegData(compressionQuality: 0.96) ?? data
     }
 
     // MARK: AVCapturePhotoCaptureDelegate
@@ -811,9 +838,35 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             }
 
             self.pendingSettings.removeValue(forKey: requestID)
+            let rawImage = pending.images.last ?? image
             let finalData = pending.images.count > 1
                 ? (Self.averageImageData(pending.images) ?? data)
                 : data
+
+            // 人像场景：用同帧深度图做可调景深虚化与轻度美颜，单帧处理
+            if pending.record.presetID == "portrait_bokeh_beauty", let depth = photo.depthData {
+                self.isPortraitRendering = true
+                self.statusText = "人像虚化与美颜处理中…"
+                let blur = self.portraitBlur
+                let beauty = self.beautyStrength
+                let aspect = self.aspectRatio
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let focus = PortraitRenderer.estimateFocusDistance(depth)
+                    let rendered = PortraitRenderer.render(source: rawImage, depthData: depth,
+                                                           focusDistance: focus, blur: blur,
+                                                           beautyStrength: beauty)
+                    let cropped = CameraService.cropImage(rendered, aspect: aspect)
+                    let out = cropped.jpegData(compressionQuality: 0.96) ?? data
+                    DispatchQueue.main.async {
+                        Task { @MainActor in
+                            self.finishPortraitSave(data: out, rawImage: rawImage, depth: depth,
+                                                    focus: focus, record: pending.record, isProxy: isProxy)
+                        }
+                    }
+                }
+                return
+            }
+
             let outData = self.applyAspect(finalData, isRaw: isProxy)
             self.saveToPhotos(data: outData) { [weak self] success in
                 Task { @MainActor in
@@ -839,6 +892,67 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                             self.captureOnce(evDelta: pending.record.userEVDelta, burst: true)
                         } else {
                             self.stopBurst()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func finishPortraitSave(data: Data, rawImage: UIImage, depth: AVDepthData,
+                                    focus: Float, record: CaptureRecord, isProxy: Bool) {
+        isPortraitRendering = false
+        lastPortraitSource = PortraitSource(image: rawImage, depthData: depth, focusDistance: focus)
+        saveToPhotos(data: data) { [weak self] success in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if success {
+                    self.statusText = "已保存人像（右上角可再调景深）"
+                    var rec = record
+                    rec.proRAW = isProxy
+                    self.lastCapturedRecord = rec
+                    self.lastCapturedImage = UIImage(data: data)
+                } else {
+                    self.statusText = "写入相册失败，请检查「添加到照片」权限"
+                }
+                if self.isBursting {
+                    if self.burstRemaining > 0 {
+                        self.burstRemaining -= 1
+                        self.captureOnce(evDelta: record.userEVDelta, burst: true)
+                    } else {
+                        self.stopBurst()
+                    }
+                }
+            }
+        }
+    }
+
+    /// 拍后按当前景深/美颜档位重新渲染并另存为新照片
+    func reRenderAndSavePortrait() {
+        guard let src = lastPortraitSource, !isPortraitRendering else { return }
+        isPortraitRendering = true
+        statusText = "重新渲染人像…"
+        let blur = portraitBlur
+        let beauty = beautyStrength
+        let aspect = aspectRatio
+        DispatchQueue.global(qos: .userInitiated).async {
+            let rendered = PortraitRenderer.render(source: src.image, depthData: src.depthData,
+                                                   focusDistance: src.focusDistance, blur: blur,
+                                                   beautyStrength: beauty)
+            let cropped = CameraService.cropImage(rendered, aspect: aspect)
+            let out = cropped.jpegData(compressionQuality: 0.96)
+            DispatchQueue.main.async {
+                Task { @MainActor in
+                    self.isPortraitRendering = false
+                    guard let data = out else {
+                        self.statusText = "人像渲染失败"
+                        return
+                    }
+                    self.saveToPhotos(data: data) { [weak self] ok in
+                        Task { @MainActor in
+                            self?.statusText = ok
+                                ? "已另存人像（虚化 \(blur.rawValue) · 美颜 \(Int(beauty * 100))%）"
+                                : "写入相册失败"
                         }
                     }
                 }

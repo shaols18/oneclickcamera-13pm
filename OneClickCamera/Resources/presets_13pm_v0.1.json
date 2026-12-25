@@ -1,7 +1,7 @@
 {
   "schema_version": "1.2",
   "name": "iPhone 13 Pro Max 高频场景预设库",
-  "status": "v0.3_native_handfeel_and_telephoto_lowlight",
+  "status": "v0.4_clean_viewfinder_and_portrait_bokeh",
   "generated": "2026-12-25",
   "device_profile": {
     "model": "iPhone 13 Pro Max",
@@ -226,6 +226,26 @@
       "support_required": "静止主体：双手握持、倚靠固定物、屏息；手持安全快门约 1/100s，3 帧平均降噪",
       "warning": "3x 长焦 f/2.8 比 1x 主摄少 1.8 档进光；能走近两步就用 1x 拍，不要数码变焦硬拉到 6x 以上。主体在动请改用「运动抓拍」且勿叠帧。",
       "tuning": "主体偏暗可加 EV 到 +0.8；仍不足先走近或倚靠固定物，不靠堆 ISO 硬救。"
+    },
+    {
+      "id": "portrait_bokeh_beauty",
+      "name": "人像 · 虚化美颜",
+      "priority": 11,
+      "lock_strategy": "hybrid",
+      "quality_prioritization": "quality",
+      "lens": "wide",
+      "locked": ["focus"],
+      "auto": ["iso", "shutter", "wb"],
+      "iso": {"mode": "auto", "min_value": 100, "max_value": 1600},
+      "shutter": {"mode": "auto", "min_seconds": 0.002, "max_seconds": 0.033},
+      "wb_kelvin": {"mode": "auto", "note": "AWB 保肤色；混合光下锁 K 易偏色"},
+      "focus": "点按人脸对焦并长按锁定 AE/AF",
+      "format": "HEIF（同帧采集深度图，App 内可调景深虚化 + 轻度美颜；自动关闭 ProRAW）",
+      "ev_bias": 0.3,
+      "night_stack_frames": 1,
+      "support_required": "依赖深度图；拍完在右上角「参数/人像」中可重调虚化与美颜强度并另存为新照片（仅本次打开内有效）",
+      "warning": "暗光或 3x 长焦下深度边缘可能失准；建议用 1x 主摄、光线均匀、人物与背景拉开距离；主体移动请改用「运动抓拍」。虚化与人像光效无法复刻系统原生计算摄影。",
+      "tuning": "虚化档位（关/弱/中/强）与轻度美颜强度（默认 30%）在右上角按需调节，不占取景画面。"
     }
   ],
   "calibration": {
