@@ -50,8 +50,9 @@ final class RotationBridge: ObservableObject {
         var node: UIView? = start.superview
         while let v = node {
             if let pres = v.layer.presentation() {
+                // CATransform3D 用 m11/m12 表示 xy 平面的旋转分量
                 let t = pres.transform
-                let a = atan2(t.b, t.a)
+                let a = atan2(t.m12, t.m11)
                 if abs(a) > abs(best) { best = a }
             }
             node = v.superview

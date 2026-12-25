@@ -68,7 +68,7 @@ final class CameraPreviewContainer: UIView {
     }
 
     private func updateLayerFrame() {
-        let s = targetSize.isEmpty ? bounds.size : targetSize
+        let s = (targetSize.width > 1 && targetSize.height > 1) ? targetSize : bounds.size
         // 与 CameraGeometry.previewLayerRect 同尺寸，但在中心基准坐标下居中
         let f = CGRect(x: -s.width / 2, y: -s.height / 2, width: s.width, height: s.height)
         guard previewLayer.frame != f else { return }
@@ -86,7 +86,7 @@ final class CameraPreviewContainer: UIView {
     /// 转场开始：把容器扩到屏幕对角线（旋转任意角度都能盖满屏幕，不露黑角），
     /// previewLayer 自身 frame 保持不变，因此可见取景内容在起始瞬间完全不变。
     func beginCounterRotation() {
-        let s = normalSize.isEmpty ? bounds.size : normalSize
+        let s = (normalSize.width > 1 && normalSize.height > 1) ? normalSize : bounds.size
         let d = hypot(s.width, s.height)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -508,7 +508,7 @@ struct ContentView: View {
             // 横竖屏、传感器形状、刘海侧全部来自相机服务同一帧发布的 OrientationState，
             // 不再用 GeometryReader 宽高在中途翻转，避免与 videoRotationAngle 错帧甩动
             let isLandscape = camera.orientation.isLandscape
-            let viewSize = rotationBridge.stableViewSize ?? geo.size
+            let viewSize = geo.size
             let geom = CameraGeometry(viewSize: viewSize,
                                       aspect: camera.aspectRatio,
                                       isLandscape: isLandscape,
