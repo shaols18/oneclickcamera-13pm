@@ -10,8 +10,17 @@ struct CameraGeometry {
     let viewSize: CGSize
     let aspect: PhotoAspect
     let isLandscape: Bool
+    /// 预览连接真实旋转后的传感器形状：90°/270° 为竖置 3:4，0°/180° 为横置 4:3
+    let sensorIsPortrait: Bool
 
-    var sensorAspect: CGFloat { isLandscape ? 4.0 / 3.0 : 3.0 / 4.0 }
+    init(viewSize: CGSize, aspect: PhotoAspect, isLandscape: Bool, sensorIsPortrait: Bool? = nil) {
+        self.viewSize = viewSize
+        self.aspect = aspect
+        self.isLandscape = isLandscape
+        self.sensorIsPortrait = sensorIsPortrait ?? !isLandscape
+    }
+
+    var sensorAspect: CGFloat { sensorIsPortrait ? 3.0 / 4.0 : 4.0 / 3.0 }
 
     /// 按设备方向解释画幅：竖持 16:9 即 9:16，竖持 4:3 即 3:4，与原生相机一致。
     var effectiveAspect: CGFloat {

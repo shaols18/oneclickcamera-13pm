@@ -34,12 +34,21 @@ targets:
       path: OneClickCamera/Info.plist
       properties:
         CFBundleDisplayName: 一键拍照 13PM
-        CFBundleShortVersionString: "0.5.0"
-        CFBundleVersion: "5"
+        CFBundleShortVersionString: "0.6.0"
+        CFBundleVersion: "6"
         NSCameraUsageDescription: "用于一键套用场景参数并拍照，照片仅保存在本机相册，不上传网络。"
         NSPhotoLibraryAddUsageDescription: "用于把拍摄的照片保存到相册，不读取其余照片。"
         NSPhotoLibraryUsageDescription: "用于把拍摄的照片保存到相册。"
         NSMicrophoneUsageDescription: "演唱会视频录制需要麦克风权限（仅录像时使用）。"
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         UILaunchScreen: {}
         CFBundleURLTypes:
           - CFBundleURLSchemes:

@@ -8,6 +8,7 @@ import CoreMotion
 final class CameraPreviewContainer: UIView {
     private let previewLayer: AVCaptureVideoPreviewLayer
     private var targetRect: CGRect = .zero
+    var onWindowAttach: (() -> Void)?
 
     init(previewLayer: AVCaptureVideoPreviewLayer) {
         self.previewLayer = previewLayer
@@ -25,6 +26,12 @@ final class CameraPreviewContainer: UIView {
         setNeedsLayout()
     }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // 旋转协调器需要 layer 已在视图层级中，才能按实际位置计算预览角
+        if window != nil { onWindowAttach?() }
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         previewLayer.frame = targetRect.isEmpty ? bounds : targetRect
@@ -34,14 +41,17 @@ final class CameraPreviewContainer: UIView {
 struct PreviewView: UIViewRepresentable {
     let layer: AVCaptureVideoPreviewLayer
     let geometry: CameraGeometry
+    var onWindowAttach: (() -> Void)?
 
     func makeUIView(context: Context) -> CameraPreviewContainer {
         let v = CameraPreviewContainer(previewLayer: layer)
+        v.onWindowAttach = onWindowAttach
         v.update(rect: geometry.previewLayerRect)
         return v
     }
 
     func updateUIView(_ uiView: CameraPreviewContainer, context: Context) {
+        uiView.onWindowAttach = onWindowAttach
         uiView.update(rect: geometry.previewLayerRect)
     }
 }
@@ -344,6 +354,7 @@ struct AspectMask: View {
 @MainActor
 final class LevelSensor: ObservableObject {
     @Published var isLevel = false
+    @Published var interfaceOrientation: UIInterfaceOrientation = .portrait
     private let motion = CMMotionManager()
 
     func start() {
@@ -351,11 +362,21 @@ final class LevelSensor: ObservableObject {
         motion.deviceMotionUpdateInterval = 0.1
         motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
             guard let self = self, let data = data else { return }
-            let roll = data.attitude.roll * 180 / .pi
+            let g = data.gravity
             Task { @MainActor in
-                self.isLevel = abs(roll) < 2.0
+                let landscape = self.interfaceOrientation.isLandscape
+                let offAxis = landscape ? g.y : g.x
+                let mainAxis = landscape ? g.x : g.y
+                self.isLevel = abs(offAxis) < 0.035 && abs(mainAxis) > 0.5
             }
         }
+    }
+
+    func syncOrientation() {
+        let o = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first?.interfaceOrientation ?? .portrait
+        interfaceOrientation = o
     }
 
     func stop() { motion.stopDeviceMotionUpdates() }
@@ -399,9 +420,12 @@ struct ContentView: View {
             let isLandscape = geo.size.width > geo.size.height
             let geom = CameraGeometry(viewSize: geo.size,
                                       aspect: camera.aspectRatio,
-                                      isLandscape: isLandscape)
+                                      isLandscape: isLandscape,
+                                      sensorIsPortrait: camera.previewIsPortrait)
+            let shutterOnRight = level.interfaceOrientation != .landscapeLeft
             ZStack {
-                PreviewView(layer: camera.previewLayer, geometry: geom)
+                PreviewView(layer: camera.previewLayer, geometry: geom,
+                            onWindowAttach: { camera.attachRotationObserver() })
                     .ignoresSafeArea()
 
                 GestureHostView(
@@ -430,31 +454,30 @@ struct ContentView: View {
                 )
                 .ignoresSafeArea()
 
-                // 渐变只压控件所在边，避免横屏压暗取景画面
+                // 渐变只压控件所在边，刘海一侧完全不压暗、不放控件
                 if isLandscape {
                     HStack(spacing: 0) {
-                        LinearGradient(colors: [.black.opacity(0.5), .clear],
-                                       startPoint: .leading, endPoint: .trailing)
-                            .frame(width: 170)
-                        Spacer()
-                        LinearGradient(colors: [.clear, .black.opacity(0.62)],
-                                       startPoint: .leading, endPoint: .trailing)
-                            .frame(width: 150)
+                        if shutterOnRight {
+                            Spacer()
+                            LinearGradient(colors: [.clear, .black.opacity(0.6)],
+                                           startPoint: .leading, endPoint: .trailing)
+                                .frame(width: 160)
+                        } else {
+                            LinearGradient(colors: [.black.opacity(0.6), .clear],
+                                           startPoint: .leading, endPoint: .trailing)
+                                .frame(width: 160)
+                            Spacer()
+                        }
                     }
                     .allowsHitTesting(false)
                     .ignoresSafeArea()
                 } else {
-                    VStack(spacing: 0) {
-                        LinearGradient(colors: [.black.opacity(0.55), .clear],
-                                       startPoint: .top, endPoint: .bottom)
-                            .frame(height: 130)
-                        Spacer()
-                        LinearGradient(colors: [.clear, .black.opacity(0.72)],
-                                       startPoint: .top, endPoint: .bottom)
-                            .frame(height: 220)
-                    }
-                    .allowsHitTesting(false)
-                    .ignoresSafeArea()
+                    LinearGradient(colors: [.clear, .black.opacity(0.72)],
+                                   startPoint: .top, endPoint: .bottom)
+                        .frame(height: 220)
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                        .allowsHitTesting(false)
+                        .ignoresSafeArea()
                 }
 
                 if showGrid { GridOverlay(rect: geom.cropRect) }
@@ -531,15 +554,29 @@ struct ContentView: View {
                 }
 
                 if isLandscape {
-                    landscapeControls
+                    landscapeControls(shutterOnRight: shutterOnRight)
                 } else {
                     portraitControls
                 }
             }
-            .onChange(of: isLandscape) { camera.updateOrientation(isLandscape: $0) }
-            .onAppear { camera.updateOrientation(isLandscape: isLandscape) }
+            .onChange(of: isLandscape) { _ in
+                level.syncOrientation()
+                camera.updateOrientation(isLandscape: isLandscape)
+            }
+            .onAppear {
+                level.syncOrientation()
+                camera.updateOrientation(isLandscape: isLandscape)
+            }
         }
         .ignoresSafeArea()
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            level.syncOrientation()
+            camera.syncRotation()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            level.syncOrientation()
+            camera.syncRotation()
+        }
         .sheet(isPresented: $showScenePicker) { scenePicker }
         .sheet(isPresented: $showOptions) { optionsSheet }
         .sheet(isPresented: $showParameters) { parametersSheet }
@@ -600,23 +637,6 @@ struct ContentView: View {
         .accessibilityLabel("设置与标定")
     }
 
-    private var sceneNameButton: some View {
-        Button { showScenePicker = true } label: {
-            HStack(spacing: 6) {
-                Text(selectedPreset?.name ?? "选择场景")
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Image(systemName: "chevron.down")
-                    .font(.caption.weight(.bold))
-            }
-            .foregroundStyle(.white)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(.black.opacity(0.5), in: Capsule())
-        }
-        .accessibilityLabel("选择拍摄场景")
-    }
-
     private var infoButton: some View {
         Button { showParameters = true } label: {
             Image(systemName: camera.lastWarnings.isEmpty ? "info.circle" : "exclamationmark.triangle.fill")
@@ -626,21 +646,6 @@ struct ContentView: View {
                 .background(.black.opacity(0.4), in: Circle())
         }
         .accessibilityLabel("参数与人像调节")
-    }
-
-    private var toolRow: some View {
-        HStack(spacing: 10) {
-            toolButton(title: flashTitle(), system: flashIcon(), active: camera.flashMode != .off) {
-                cycleFlash()
-            }
-            toolButton(title: timerTitle(), system: "timer", active: camera.timerSeconds > 0) {
-                cycleTimer()
-            }
-            toolButton(title: camera.aspectRatio.rawValue, system: "crop",
-                       active: camera.aspectRatio != .fourThree) {
-                showAspectPicker = true
-            }
-        }
     }
 
     private func lensButton(_ key: LensKey) -> some View {
@@ -700,25 +705,26 @@ struct ContentView: View {
         .accessibilityLabel("一键拍照，长按连拍")
     }
 
-    // MARK: - 竖屏布局（顶部选择键 + 底部居中快门）
+    // MARK: - 竖屏布局（顶部完全留给取景，控件全部收到底部并避让 home 指示条）
 
     private var portraitControls: some View {
-        VStack(spacing: 0) {
-            VStack(spacing: 8) {
-                HStack {
+        GeometryReader { g in
+            let bottomInset = max(g.safeAreaInsets.bottom, 16)
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    toolButton(title: flashTitle(), system: flashIcon(), active: camera.flashMode != .off) {
+                        cycleFlash()
+                    }
+                    toolButton(title: timerTitle(), system: "timer", active: camera.timerSeconds > 0) {
+                        cycleTimer()
+                    }
+                    toolButton(title: camera.aspectRatio.rawValue, system: "crop",
+                               active: camera.aspectRatio != .fourThree) {
+                        showAspectPicker = true
+                    }
                     settingsButton
-                    Spacer()
-                    sceneNameButton
-                    Spacer()
                     infoButton
                 }
-                .padding(.horizontal, 14)
-                toolRow
-            }
-            .frame(maxHeight: .infinity, alignment: .top)
-            .padding(.top, 4)
-
-            VStack(spacing: 14) {
                 HStack(spacing: 14) {
                     ForEach(LensKey.allCases) { lensButton($0) }
                 }
@@ -733,48 +739,82 @@ struct ContentView: View {
                 }
                 .padding(.horizontal, 22)
             }
-            .padding(.bottom, 20)
+            .padding(.bottom, bottomInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    // MARK: - 横屏布局（左侧少量工具 + 右侧竖排快门与镜头档位，贴合横握拇指）
+    // MARK: - 横屏布局（单侧竖列，永远落在拇指侧、与刘海/灵动岛相反）
 
-    private var landscapeControls: some View {
-        HStack(spacing: 0) {
-            VStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 6) {
-                        settingsButton
-                        sceneNameButton
-                        infoButton
-                    }
-                    toolRow
-                }
-                .padding(.leading, 12)
-                .padding(.top, 6)
-
-                Spacer()
-
-                HStack(spacing: 10) {
-                    thumbnailButton
+    private func landscapeControls(shutterOnRight: Bool) -> some View {
+        GeometryReader { g in
+            let topInset = max(g.safeAreaInsets.top, 10)
+            let bottomInset = max(g.safeAreaInsets.bottom, 10)
+            let sideInset = max(shutterOnRight ? g.safeAreaInsets.right : g.safeAreaInsets.left, 14)
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    settingsButton
+                    infoButton
                     sceneGridButton
                 }
-                .padding(.leading, 16)
-                .padding(.bottom, 12)
-            }
-
-            Spacer()
-
-            VStack(spacing: 14) {
-                VStack(spacing: 10) {
-                    ForEach(LensKey.allCases) { lensButton($0) }
+                Spacer(minLength: 4)
+                VStack(spacing: 6) {
+                    ForEach(LensKey.allCases) { compactLensButton($0) }
                 }
+                Spacer(minLength: 4)
                 shutterButton
+                Spacer(minLength: 4)
+                landscapeToolRow
+                Spacer(minLength: 4)
+                thumbnailButton
             }
-            .padding(.trailing, 16)
+            .padding(.top, topInset)
+            .padding(.bottom, bottomInset)
+            .padding(shutterOnRight ? .trailing : .leading, sideInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity,
+                   alignment: shutterOnRight ? .trailing : .leading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func compactLensButton(_ key: LensKey) -> some View {
+        Button { selectLens(key) } label: {
+            Text(shortLensLabel(key))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(camera.activeLens == key ? .yellow : .white)
+                .frame(width: 38, height: 38)
+                .background(camera.activeLens == key ? .black.opacity(0.6) : .black.opacity(0.32),
+                            in: Circle())
+        }
+        .accessibilityLabel(key.label)
+    }
+
+    private var landscapeToolRow: some View {
+        HStack(spacing: 6) {
+            Button { cycleFlash() } label: {
+                Image(systemName: flashIcon())
+                    .font(.caption)
+                    .foregroundStyle(camera.flashMode != .off ? .yellow : .white)
+                    .frame(width: 32, height: 28)
+                    .background(.black.opacity(0.45), in: Capsule())
+            }
+            .accessibilityLabel("闪光灯")
+            Button { cycleTimer() } label: {
+                Image(systemName: "timer")
+                    .font(.caption)
+                    .foregroundStyle(camera.timerSeconds > 0 ? .yellow : .white)
+                    .frame(width: 32, height: 28)
+                    .background(.black.opacity(0.45), in: Capsule())
+            }
+            .accessibilityLabel("定时")
+            Button { showAspectPicker = true } label: {
+                Text(camera.aspectRatio.rawValue)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(camera.aspectRatio != .fourThree ? .yellow : .white)
+                    .frame(width: 42, height: 28)
+                    .background(.black.opacity(0.45), in: Capsule())
+            }
+            .accessibilityLabel("照片比例")
+        }
     }
 
     // MARK: - 提示与小工具
@@ -862,6 +902,7 @@ struct ContentView: View {
         evDelta = 0
         camera.applyPreset(preset, evDelta: 0, respectPresetLens: true)
         showScenePicker = false
+        flashToast(preset.name)
     }
 
     private func selectLens(_ key: LensKey) {

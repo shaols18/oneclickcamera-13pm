@@ -1,8 +1,16 @@
-# 一键拍照 13PM（v0.5：全画幅所见即所得 + 横屏原生手感 + 人像方向）
+# 一键拍照 13PM（v0.6：方向同步 + 干净取景 + 横屏镜像按键）
 
 iPhone 13 Pro Max 单机型、纯端侧「一键套用场景预设并拍照」App。**不联网、不调云端模型、照片直接进相册**，全部参数来自随包内置的 `presets_13pm_v0.1.json`（当前内容 `v0.5_bounded_exposure_and_ghostfree`：11 个场景）。
 
-> 状态：**v0.5 待真机覆盖重签与标定**。由 Codemagic 免费云端编未签名 IPA，Windows 端 Sideloadly 覆盖安装；Bundle ID 固定 `com.oneclickcamera.app`，每 7 天同 Apple ID 覆盖重签不丢标定数据。
+> 状态：**v0.6 待真机覆盖重签与标定**。由 Codemagic 免费云端编未签名 IPA，Windows 端 Sideloadly 覆盖安装；Bundle ID 固定 `com.oneclickcamera.app`，每 7 天同 Apple ID 覆盖重签不丢标定数据。
+
+## v0.6（按 iPhone 规则同步旋转、去掉鸡肋顶栏、横屏按键镜像）
+
+- **预览与照片方向彻底同步**：传感器物理朝向固定横置，v0.1～v0.5 从未设置 `videoRotationAngle`，导致竖屏启动后转横屏画面倒向一侧、横拍照片 EXIF 也错。v0.6 在 iOS 17+ 用 `AVCaptureDevice.RotationCoordinator` 的 KVO 分别把预览角和拍摄角写到 `previewLayer.connection` 与 `photoOutput.connection`（iOS 16 按 `UIWindowScene.interfaceOrientation` 映射 90/0/180/270°），换实体镜头后重建协调器并在每次拍照前复写拍摄角；`project.yml` 明确声明竖屏 + 左右横屏。
+- **几何与水平仪按真实方向**：`CameraGeometry` 的传感器比例改由真实预览旋转角推导，不再靠 UI 宽高猜；`LevelSensor` 按当前界面方向取重力分量，横屏水平提示也生效。
+- **取景页只留必要键**：删掉顶部常驻栏（原本同时与底部重复、且竖屏顶在灵动岛/状态栏下、横屏被刘海压住）；竖屏把闪光/定时/比例/设置/参数/场景全部收到底部，并避让 home 指示条；选场景后短暂浮出场景名提示。
+- **横屏单侧竖列 + 方向镜像**：所有控件集中到**与刘海/灵动岛相反、贴合拇指的一侧**，左横与右横自动镜像（`.landscapeRight` 在右、`.landscapeLeft` 在左）；快门、`.5/1x/3`、工具、缩略图与场景入口一竖列排布，渐变只压控件侧，不再遮挡有效画面。
+- **拍照参数链路与白板基线未动**：4:3 单帧、+0.7EV、AWB、有界曝光、去鬼影规则全部保持 v0.4 原样。
 
 ## v0.5（预览与成片统一、横屏布局、人像方向）
 
