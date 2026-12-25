@@ -22,6 +22,7 @@ final class CameraPreviewContainer: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     func update(rect: CGRect) {
+        guard targetRect != rect else { return }
         targetRect = rect
         setNeedsLayout()
     }
@@ -34,7 +35,13 @@ final class CameraPreviewContainer: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        previewLayer.frame = targetRect.isEmpty ? bounds : targetRect
+        let r = targetRect.isEmpty ? bounds : targetRect
+        guard previewLayer.frame != r else { return }
+        // 关闭 CALayer 默认 0.25s 隐式动画，让 frame 与系统旋转动画同帧，避免二次甩动
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        previewLayer.frame = r
+        CATransaction.commit()
     }
 }
 
@@ -417,12 +424,14 @@ struct ContentView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let isLandscape = geo.size.width > geo.size.height
+            // 横竖屏、传感器形状、刘海侧全部来自相机服务同一帧发布的 OrientationState，
+            // 不再用 GeometryReader 宽高在中途翻转，避免与 videoRotationAngle 错帧甩动
+            let isLandscape = camera.orientation.isLandscape
             let geom = CameraGeometry(viewSize: geo.size,
                                       aspect: camera.aspectRatio,
                                       isLandscape: isLandscape,
-                                      sensorIsPortrait: camera.previewIsPortrait)
-            let notchOnRight = level.interfaceOrientation == .landscapeLeft
+                                      sensorIsPortrait: camera.orientation.sensorIsPortrait)
+            let notchOnRight = camera.orientation.notchOnRight
             ZStack {
                 PreviewView(layer: camera.previewLayer, geometry: geom,
                             onWindowAttach: { camera.attachRotationObserver() })
@@ -552,23 +561,12 @@ struct ContentView: View {
                     portraitControls
                 }
             }
-            .onChange(of: isLandscape) { _ in
-                level.syncOrientation()
-                camera.updateOrientation(isLandscape: isLandscape)
-            }
-            .onAppear {
-                level.syncOrientation()
-                camera.updateOrientation(isLandscape: isLandscape)
-            }
+            .onAppear { level.syncOrientation() }
         }
         .ignoresSafeArea()
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            // 仅水平仪使用；预览角在 iOS 17+ 只由 RotationCoordinator 同步写入
             level.syncOrientation()
-            camera.syncRotation()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            level.syncOrientation()
-            camera.syncRotation()
         }
         .sheet(isPresented: $showScenePicker) { scenePicker }
         .sheet(isPresented: $showOptions) { optionsSheet }
