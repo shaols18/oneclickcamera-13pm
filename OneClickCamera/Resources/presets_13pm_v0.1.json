@@ -1,7 +1,7 @@
 {
   "schema_version": "1.2",
   "name": "iPhone 13 Pro Max 高频场景预设库",
-  "status": "v0.4_clean_viewfinder_and_portrait_bokeh",
+  "status": "v0.5_bounded_exposure_and_ghostfree",
   "generated": "2026-12-25",
   "device_profile": {
     "model": "iPhone 13 Pro Max",
@@ -16,15 +16,15 @@
     "must_use_physical_device": true,
     "third_party_limits": {
       "system_night_mode": "iPhone 原生夜景（1-3 秒多帧）由系统相机私有管线实现，公开 AVFoundation 不向第三方开放；第三方只能用 .quality + 自研多帧堆栈 + 正 EV 补偿逼近。",
-      "iso_only_lock": "AVFoundation 的 setExposureModeCustom 必须同时锁 ISO 与快门，无法只锁 ISO 让快门自动；hybrid 场景交还连续自动测光 + EV 补偿。",
-      "shutter_only_lock": "无原生快门优先；用连续自动测光采样当前 ISO 后，按目标快门锁本帧，每次拍摄重试。"
+      "iso_only_lock": "AVFoundation 的 setExposureModeCustom 必须同时锁 ISO 与快门，无法只锁 ISO 让快门自动；hybrid 场景取景时保持连续自动测光 + EV，拍照瞬间按收敛后的测光值做有界曝光限幅。",
+      "shutter_only_lock": "无原生快门优先；拍照瞬间用连续自动测光采样当前 ISO 与快门，若越过场景边界则按保亮度、防糊优先的原则同时锁 ISO/快门，拍完恢复连续 AE。"
     }
   },
   "global_rules": {
     "exposure_compensation": "夜景/暗部用正补偿 +0.6~+1.0EV 抵消第三方无原生夜景多帧的欠曝；晴天与高反差场景 0.0EV 交由 Smart HDR 压高光；逆光对脸 +0.8~+1.0EV；文档白纸 +0.7EV。",
     "white_balance": "默认连续自动白平衡（AWB），避免暖光/混合光下锁死 K 值导致偏黄；仅舞台等需要防灯色跳变的场景锁 K。",
-    "quality_prioritization_rule": "暗光与静物用 .quality 取最高单帧质量；夜景叠加自研 3 帧平均降噪；真手动快门场景必须 .speed 防止系统多帧覆盖快门。",
-    "ae_convergence": "拍照瞬间不要重复切换 exposureMode，否则 AE 重新收敛导致欠曝；模式只在切换场景/镜头时设置。"
+    "quality_prioritization_rule": "暗光与静物用 .quality 取最高单帧质量；仅静止静物场景保留带帧差运动检测的多帧平均；含人物场景一律单帧以杜绝鬼影；真手动快门场景必须 .speed 防止系统多帧覆盖快门。",
+    "ae_convergence": "拍照前先设 EV 并等待测光收敛再采样，避免锁到旧 ISO；hybrid 场景未越界时不打断连续 AE，越界时仅该帧限幅并在拍完恢复 AE。"
   },
   "presets": [
     {
@@ -114,8 +114,8 @@
       "focus": "连续 AF，对焦人眼",
       "format": "HEIF",
       "ev_bias": 0.3,
-      "night_stack_frames": 2,
-      "tuning": "想保留暖氛围可降低 EV；原 -0.3EV 让室内人脸发黑，改为 +0.3EV + 2 帧平均。"
+      "night_stack_frames": 1,
+      "tuning": "想保留暖氛围可降低 EV；原 -0.3EV 让室内人脸发黑，改为 +0.3EV；含人物强制单帧防双影，快门不慢于 1/30s，必要时 ISO 适度放宽补亮。"
     },
     {
       "id": "night_portrait_handheld",
@@ -127,14 +127,14 @@
       "locked": ["focus"],
       "auto": ["iso", "shutter", "wb"],
       "iso": {"mode": "auto", "min_value": 100, "max_value": 6400},
-      "shutter": {"mode": "auto", "min_seconds": 0.033, "max_seconds": 0.125},
+      "shutter": {"mode": "auto", "min_seconds": 0.016, "max_seconds": 0.0333},
       "wb_kelvin": {"mode": "auto", "note": "AWB 防暖灯偏黄；原锁 4200K 在卧室暖光下严重偏黄"},
       "focus": "连续 AF，点按人脸锁定",
-      "format": "HEIF + 自研 3 帧平均降噪",
+      "format": "HEIF（单帧 + 防糊快门限幅）",
       "ev_bias": 0.8,
-      "night_stack_frames": 3,
-      "support_required": "手持请稳住约 1 秒，3 帧自动对齐平均降噪",
-      "warning": "第三方 App 无法调用 iPhone 原生 1-3 秒夜景管线，本场景靠 +0.8EV + quality + 3 帧平均逼近原生亮度；极暗无灯环境仍会弱于系统相机。",
+      "night_stack_frames": 1,
+      "support_required": "手持不用叠帧；快门不慢于 1/30s，靠 +0.8EV 与 ISO 适度放宽保亮度，双手握持并屏息",
+      "warning": "第三方 App 无法调用 iPhone 原生 1-3 秒夜景多帧管线；本场景取消无配准叠帧以杜绝人物双影，改用单帧 + 防糊快门限幅 + +0.8EV 逼近原生，极暗无灯环境仍会弱于系统相机。",
       "tuning": "过曝降 EV 到 +0.3；仍偏暗加到 +1.2 并倚靠固定物。原 -0.3EV 比原生暗约 2.2 档，已彻底重做。"
     },
     {
@@ -217,13 +217,13 @@
       "locked": ["focus"],
       "auto": ["iso", "shutter", "wb"],
       "iso": {"mode": "auto", "min_value": 100, "max_value": 6400},
-      "shutter": {"mode": "auto", "min_seconds": 0.004, "max_seconds": 0.125},
+      "shutter": {"mode": "auto", "min_seconds": 0.004, "max_seconds": 0.0125},
       "wb_kelvin": {"mode": "auto", "note": "远处混合光源锁 K 易偏色，保持 AWB"},
       "focus": "点按主体对焦并长按锁定 AE/AF，勿对大片暗背景或玻璃反光",
       "format": "HEIF（暗光不用 ProRAW，避免丢失多帧降噪）",
       "ev_bias": 0.5,
       "night_stack_frames": 3,
-      "support_required": "静止主体：双手握持、倚靠固定物、屏息；手持安全快门约 1/100s，3 帧平均降噪",
+      "support_required": "仅限静止主体：双手握持、倚靠固定物、屏息；3 帧平均带帧差运动检测，检测到移动自动退回最清晰单帧",
       "warning": "3x 长焦 f/2.8 比 1x 主摄少 1.8 档进光；能走近两步就用 1x 拍，不要数码变焦硬拉到 6x 以上。主体在动请改用「运动抓拍」且勿叠帧。",
       "tuning": "主体偏暗可加 EV 到 +0.8；仍不足先走近或倚靠固定物，不靠堆 ISO 硬救。"
     },

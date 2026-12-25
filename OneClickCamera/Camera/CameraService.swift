@@ -60,6 +60,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         let record: CaptureRecord
         let totalFrames: Int
         var images: [UIImage] = []
+        var datas: [Data] = []
+        var grayThumbs: [[UInt8]] = []
         var flashMode: AVCaptureDevice.FlashMode = .off
     }
     private var pendingSettings: [Int64: PendingShot] = [:]
@@ -101,6 +103,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     private var burstRemaining = 0
     private var timerWorkItem: DispatchWorkItem?
     private var focusIndicatorResetWorkItem: DispatchWorkItem?
+    private var presetWarnings: [String] = []
+    private var restoreAutoExposureAfterCapture = false
 
     struct AppliedExposure {
         let iso: Double
@@ -504,9 +508,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                     evBias: Double(bias),
                     quality: "balanced"
                 )
-                if preset.iso.mode == "manual" {
-                    warnings.append("AVFoundation 不支持只锁 ISO 而快门自动，本场景已降级为「自动测光 + EV 补偿」")
-                }
+                // 取景保持连续 AE；拍照瞬间由 finalizeCaptureExposure 按场景 ISO/快门边界限幅
             }
 
             if preset.wbKelvin.mode == "manual",
@@ -535,6 +537,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             warnings.append("设备配置失败：\(error.localizedDescription)")
         }
 
+        presetWarnings = warnings
         lastWarnings = warnings
         statusText = warnings.isEmpty ? "\(preset.name) 已生效" : "\(preset.name) 生效（有降级提示）"
         return warnings
@@ -555,7 +558,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         device.setWhiteBalanceModeLocked(with: g, completionHandler: nil)
     }
 
-    private func clamp(_ x: Float, _ lo: Float, _ hi: Float) -> Float {
+    private static func clamp(_ x: Float, _ lo: Float, _ hi: Float) -> Float {
         min(max(x, lo), hi)
     }
 
@@ -586,9 +589,11 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
     // MARK: 拍摄
 
-    private func prepareCaptureExposure(_ preset: Preset, evDelta: Double) {
+    /// 先设 EV，等 AE 收敛后再采样并按需限幅，完成后回调执行拍照。
+    private func prepareCaptureExposure(_ preset: Preset, evDelta: Double, completion: @escaping () -> Void) {
         guard let device = videoInput?.device, let caps = capabilities() else {
             lastWarnings = ["相机未就绪"]
+            completion()
             return
         }
         let bias = Float(preset.evBias + evDelta)
@@ -598,38 +603,116 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             if !setExposureBiasIfSupported(bias, device: device) {
                 lastWarnings = ["当前镜头不支持曝光补偿，已忽略 EV \(bias)"]
             }
-            if preset.usesCustomExposure {
-                if device.exposureMode != .continuousAutoExposure,
-                   device.isExposureModeSupported(.continuousAutoExposure) {
-                    device.exposureMode = .continuousAutoExposure
-                }
-                let sampledISO = clamp(device.iso, caps.isoMin, caps.isoMax)
-                let targetISO = clampISO(sampledISO, preset: preset, caps: caps)
-                let targetShutter = clampShutter(preset.shutter.seconds ?? (1.0 / 200.0), caps: caps)
-                device.setExposureModeCustom(
-                    duration: cmTime(seconds: targetShutter),
-                    iso: targetISO,
-                    completionHandler: nil
-                )
-                lastApplied = AppliedExposure(
-                    iso: Double(targetISO),
-                    shutterSeconds: targetShutter,
-                    wbKelvin: preset.wbKelvin.value ?? 0,
-                    evBias: Double(bias),
-                    quality: preset.usesSpeedQuality ? "speed" : "quality"
-                )
-            } else {
-                lastApplied = AppliedExposure(
-                    iso: Double(device.iso),
-                    shutterSeconds: CMTimeGetSeconds(device.exposureDuration),
-                    wbKelvin: preset.wbKelvin.value ?? 0,
-                    evBias: Double(bias),
-                    quality: preset.usesSpeedQuality ? "speed" : "quality"
-                )
+            if device.exposureMode != .continuousAutoExposure,
+               device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
             }
         } catch {
             lastWarnings = ["拍摄曝光配置失败：\(error.localizedDescription)"]
+            completion()
+            return
         }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            guard let self = self else { completion(); return }
+            self.finalizeCaptureExposure(preset, evDelta: evDelta, caps: caps, completion: completion)
+        }
+    }
+
+    /// 收敛后采样：custom 场景锁目标快门；hybrid/auto 场景仅越界时限幅（防糊优先、保亮度）。
+    private func finalizeCaptureExposure(_ preset: Preset, evDelta: Double,
+                                         caps: DeviceCapabilities, completion: () -> Void) {
+        guard let device = videoInput?.device else { completion(); return }
+        let bias = Float(preset.evBias + evDelta)
+        let sampledISO = Self.clamp(device.iso, caps.isoMin, caps.isoMax)
+        let sampledShutter = min(max(CMTimeGetSeconds(device.exposureDuration),
+                                     caps.shutterMinSeconds), caps.shutterMaxSeconds)
+        var targetISO = sampledISO
+        var targetShutter = sampledShutter
+        var lock = false
+        var note: String? = nil
+
+        if preset.usesCustomExposure {
+            targetISO = clampISO(sampledISO, preset: preset, caps: caps)
+            targetShutter = clampShutter(preset.shutter.seconds ?? (1.0 / 200.0), caps: caps)
+            lock = true
+            note = "曝光：采样 ISO \(Int(targetISO)) + 锁快门 \(preset.shutter.label ?? String(format: "1/%.0fs", 1 / targetShutter))"
+        } else if preset.hasBoundedExposure {
+            let bounded = Self.boundedExposure(sampledISO: sampledISO, sampledShutter: sampledShutter,
+                                               preset: preset, caps: caps)
+            targetISO = bounded.iso
+            targetShutter = bounded.shutter
+            lock = bounded.locked
+            note = bounded.reason
+        }
+
+        if lock {
+            do {
+                try device.lockForConfiguration()
+                device.setExposureModeCustom(duration: cmTime(seconds: targetShutter),
+                                             iso: targetISO, completionHandler: nil)
+                device.unlockForConfiguration()
+                restoreAutoExposureAfterCapture = preset.hasBoundedExposure
+            } catch {
+                lastWarnings = presetWarnings + ["限幅曝光失败：\(error.localizedDescription)"]
+            }
+        } else {
+            restoreAutoExposureAfterCapture = false
+        }
+
+        lastApplied = AppliedExposure(
+            iso: Double(targetISO),
+            shutterSeconds: targetShutter,
+            wbKelvin: preset.wbKelvin.value ?? 0,
+            evBias: Double(bias),
+            quality: preset.usesSpeedQuality ? "speed" : "quality"
+        )
+        lastWarnings = presetWarnings + (note.map { [$0] } ?? [])
+        completion()
+    }
+
+    /// 把 AE 采样结果约束到预设的 [ISO, 快门] 盒子内：优先守住快门上限防糊，保亮度，必要时适度放宽 ISO。
+    private static func boundedExposure(sampledISO: Float, sampledShutter: Double,
+                                        preset: Preset, caps: DeviceCapabilities)
+        -> (iso: Float, shutter: Double, locked: Bool, reason: String?) {
+        let sFloor = preset.shutter.minSeconds.map { min(max($0, caps.shutterMinSeconds), caps.shutterMaxSeconds) }
+            ?? caps.shutterMinSeconds
+        let sCap = preset.shutter.maxSeconds.map { min(max($0, caps.shutterMinSeconds), caps.shutterMaxSeconds) }
+            ?? caps.shutterMaxSeconds
+        let iLo = preset.iso.minValue.map { clamp(Float($0), caps.isoMin, caps.isoMax) } ?? caps.isoMin
+        let iHi = preset.iso.maxValue.map { clamp(Float($0), caps.isoMin, caps.isoMax) } ?? caps.isoMax
+        guard sFloor <= sCap, iLo <= iHi else {
+            return (sampledISO, sampledShutter, false, nil)
+        }
+        let tooSlow = sampledShutter > sCap * 1.02
+        let tooFast = sampledShutter < sFloor * 0.98
+        let isoOut = sampledISO > iHi * 1.02 || sampledISO < iLo * 0.98
+        guard tooSlow || tooFast || isoOut else {
+            return (sampledISO, sampledShutter, false, nil)
+        }
+
+        let exposure = Double(sampledISO) * sampledShutter
+        func solve(_ isoMax: Float) -> (Float, Double) {
+            let s1 = min(max(sampledShutter, sFloor), sCap)
+            let i1 = clamp(Float(exposure / max(s1, 0.000001)), iLo, isoMax)
+            let s2 = min(max(exposure / Double(max(i1, 1)), sFloor), sCap)
+            return (i1, s2)
+        }
+        var (iso, shutter) = solve(iHi)
+        var reason = tooSlow ? "AE 快门过慢，已按场景限幅防糊"
+                   : (tooFast ? "AE 快门过快，已按场景限幅" : "AE ISO 越界，已按场景限幅")
+        let achieved = Double(iso) * shutter
+        if exposure > achieved * 1.4 {
+            let rescueHi = min(max(iHi * 4, iHi), caps.isoMax, 12800)
+            let (rISO, rShutter) = solve(rescueHi)
+            if Double(rISO) * rShutter > achieved {
+                iso = rISO
+                shutter = rShutter
+                reason += "（ISO 适度放宽补亮）"
+            }
+        }
+        return (iso, shutter, true,
+                "\(reason)：1/\(Int(round(1.0 / max(shutter, 0.0001))))s · ISO \(Int(iso))")
     }
 
     /// 统一入口：处理定时与长按连拍
@@ -705,14 +788,33 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             stopBurst()
             return
         }
-        prepareCaptureExposure(preset, evDelta: evDelta)
+        prepareCaptureExposure(preset, evDelta: evDelta) { [weak self] in
+            guard let self = self else { return }
+            self.performCapture(preset: preset, evDelta: evDelta, burst: burst)
+        }
+    }
 
-        // 人像虚化需单帧 + 深度图；连拍/运动/ProRAW 同样固定单帧
+    private func performCapture(preset: Preset, evDelta: Double, burst: Bool) {
+        // 含人物场景一律单帧：无配准叠帧会产生双影；连拍/运动/人像/ProRAW 同样单帧
         let isPortrait = preset.id == "portrait_bokeh_beauty"
-        let frames = burst || isPortrait || preset.usesSpeedQuality || preset.wantsProRAW
+        let hasPeople = isPortrait || preset.id == "daylight_portrait" ||
+                        preset.id == "backlit_portrait" || preset.id == "indoor_tungsten_portrait" ||
+                        preset.id == "night_portrait_handheld"
+        let frames = burst || isPortrait || hasPeople || preset.usesSpeedQuality || preset.wantsProRAW
             ? 1
             : max(1, min(5, nightStackOverride ?? preset.nightStackFrames ?? 1))
-        let useProRAW = !isPortrait && frames == 1 && preset.wantsProRAW && aspectRatio == .fourThree
+        let rawWanted = preset.wantsProRAW && !isPortrait
+        var useProRAW = rawWanted && frames == 1 && aspectRatio == .fourThree
+        var captureNotes: [String] = []
+        if rawWanted && !useProRAW {
+            if frames > 1 {
+                captureNotes.append("多帧降噪时自动降级 HEIF（ProRAW 仅单帧）")
+            } else if aspectRatio != .fourThree {
+                captureNotes.append("\(aspectRatio.rawValue) 画幅自动降级 HEIF（ProRAW 仅 4:3）")
+            } else {
+                captureNotes.append("当前镜头不支持 ProRAW，已用 HEIF")
+            }
+        }
         let settings: AVCapturePhotoSettings
         if useProRAW,
            photoOutput.isAppleProRAWEnabled,
@@ -724,6 +826,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 processedFormat: [AVVideoCodecKey: AVVideoCodecType.hevc]
             )
         } else {
+            useProRAW = false
             settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
         }
         let flash: AVCaptureDevice.FlashMode = frames > 1 || burst ? .off : flashMode
@@ -733,6 +836,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             settings.isDepthDataDeliveryEnabled = true
         }
 
+        var notes = lastWarnings
+        notes.append(contentsOf: captureNotes)
+        lastWarnings = notes
         let record = CaptureRecord(
             timestamp: ISO8601DateFormatter().string(from: Date()),
             presetID: preset.id,
@@ -746,8 +852,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             evBias: lastApplied?.evBias ?? preset.evBias,
             userEVDelta: evDelta,
             qualityPrioritization: preset.usesSpeedQuality ? "speed" : "quality",
-            proRAW: settings.rawPhotoPixelFormatType != 0 && preset.wantsProRAW,
-            fallbackReason: lastWarnings.joined(separator: " | "),
+            proRAW: useProRAW && settings.rawPhotoPixelFormatType != 0,
+            fallbackReason: notes.joined(separator: " | "),
             zoomFactor: Float(displayZoom)
         )
         pendingSettings[settings.uniqueID] = PendingShot(record: record, totalFrames: frames, flashMode: flash)
@@ -755,7 +861,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
-    /// 递推等权平均：alpha = 1/(i+1)
+    /// 递推等权平均：alpha = 1/(i+1)，仅在帧差检测判定静止后调用
     private static func averageImageData(_ images: [UIImage]) -> Data? {
         guard let first = images.first else { return nil }
         let size = first.size
@@ -770,6 +876,71 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             }
         }
         return merged.jpegData(compressionQuality: 0.95)
+    }
+
+    /// 64×64 灰度缩略图，用于帧差运动检测与清晰度评分
+    private static func thumbnailGray(_ image: UIImage, size: Int = 64) -> [UInt8]? {
+        guard let cg = image.cgImage else { return nil }
+        let cs = CGColorSpaceCreateDeviceGray()
+        var bytes = [UInt8](repeating: 0, count: size * size)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(data: raw.baseAddress, width: size, height: size,
+                                      bitsPerComponent: 8, bytesPerRow: size, space: cs,
+                                      bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: size, height: size))
+            return true
+        }
+        return ok ? bytes : nil
+    }
+
+    private static func meanAbsDiff(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        guard a.count == b.count, !a.isEmpty else { return .greatestFiniteMagnitude }
+        var sum = 0.0
+        for i in 0..<a.count { sum += Double(abs(Int(a[i]) - Int(b[i]))) }
+        return sum / Double(a.count)
+    }
+
+    private static func sharpnessScore(_ gray: [UInt8], size: Int = 64) -> Double {
+        guard gray.count >= size * size else { return 0 }
+        var sum = 0.0
+        for y in 1..<(size - 1) {
+            for x in 1..<(size - 1) {
+                let i = y * size + x
+                let lap = Double(gray[i]) * 4 - Double(gray[i - 1]) - Double(gray[i + 1])
+                        - Double(gray[i - size]) - Double(gray[i + size])
+                sum += lap * lap
+            }
+        }
+        return sum / Double((size - 2) * (size - 2))
+    }
+
+    /// 多帧合成：帧差过大视为有运动，退回最清晰单帧，彻底避免无配准鬼影。
+    private static func resolveStack(_ shot: PendingShot) -> (data: Data, note: String?) {
+        if shot.datas.count <= 1 {
+            return (shot.datas.last ?? Data(), nil)
+        }
+        let thumbs = shot.grayThumbs
+        var hasMotion = thumbs.count < shot.datas.count
+        if !hasMotion {
+            for i in 1..<thumbs.count {
+                if meanAbsDiff(thumbs[i - 1], thumbs[i]) > 12.0 {
+                    hasMotion = true
+                    break
+                }
+            }
+        }
+        if hasMotion {
+            var best = 0
+            var bestScore = -1.0
+            for (i, g) in thumbs.enumerated() {
+                let s = sharpnessScore(g)
+                if s > bestScore { bestScore = s; best = i }
+            }
+            return (shot.datas[min(best, shot.datas.count - 1)], "检测到画面移动，已选最清晰单帧（避免鬼影）")
+        }
+        let averaged = averageImageData(shot.images) ?? shot.datas.last ?? Data()
+        return (averaged, "已保存（\(shot.datas.count) 帧静止平均降噪）")
     }
 
     /// 按画幅中心裁剪（4:3 不处理）
@@ -801,6 +972,19 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         return Self.cropImage(image, aspect: aspectRatio).jpegData(compressionQuality: 0.96) ?? data
     }
 
+    /// 有界曝光只在拍照那一帧锁 ISO/快门，拍完立刻交还连续 AE，保住取景手感。
+    private func restoreAutoExposureIfNeeded() {
+        guard restoreAutoExposureAfterCapture else { return }
+        restoreAutoExposureAfterCapture = false
+        guard let device = videoInput?.device,
+              device.isExposureModeSupported(.continuousAutoExposure) else { return }
+        do {
+            try device.lockForConfiguration()
+            device.exposureMode = .continuousAutoExposure
+            device.unlockForConfiguration()
+        } catch {}
+    }
+
     // MARK: AVCapturePhotoCaptureDelegate
 
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput,
@@ -811,6 +995,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             guard var pending = self.pendingSettings[requestID] else { return }
             if let error = error {
                 self.pendingSettings.removeValue(forKey: requestID)
+                self.restoreAutoExposureIfNeeded()
                 self.statusText = "拍摄失败：\(error.localizedDescription)"
                 self.stopBurst()
                 return
@@ -818,12 +1003,15 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             guard let data = photo.fileDataRepresentation(),
                   let image = UIImage(data: data) else {
                 self.pendingSettings.removeValue(forKey: requestID)
+                self.restoreAutoExposureIfNeeded()
                 self.statusText = "照片数据为空"
                 self.stopBurst()
                 return
             }
             let isProxy = photo.isRawPhoto
             pending.images.append(image)
+            pending.datas.append(data)
+            if let thumb = Self.thumbnailGray(image) { pending.grayThumbs.append(thumb) }
 
             if pending.images.count < pending.totalFrames {
                 self.pendingSettings.removeValue(forKey: requestID)
@@ -838,10 +1026,10 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             }
 
             self.pendingSettings.removeValue(forKey: requestID)
+            self.restoreAutoExposureIfNeeded()
+            let resolved = Self.resolveStack(pending)
             let rawImage = pending.images.last ?? image
-            let finalData = pending.images.count > 1
-                ? (Self.averageImageData(pending.images) ?? data)
-                : data
+            let finalData = resolved.data
 
             // 人像场景：用同帧深度图做可调景深虚化与轻度美颜，单帧处理
             if pending.record.presetID == "portrait_bokeh_beauty", let depth = photo.depthData {
@@ -872,8 +1060,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 Task { @MainActor in
                     guard let self = self else { return }
                     if success {
-                        if pending.images.count > 1 {
-                            self.statusText = "已保存（\(pending.images.count) 帧平均降噪）"
+                        if let note = resolved.note {
+                            self.statusText = "已保存（\(note)）"
                         } else if isProxy {
                             self.statusText = "已保存 ProRAW"
                         } else {
@@ -882,7 +1070,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                         var rec = pending.record
                         rec.proRAW = isProxy
                         self.lastCapturedRecord = rec
-                        self.lastCapturedImage = pending.images.last
+                        self.lastCapturedImage = UIImage(data: finalData) ?? pending.images.last
                     } else {
                         self.statusText = "写入相册失败，请检查「添加到照片」权限"
                     }

@@ -255,7 +255,8 @@ struct VerticalEVSlider: View {
                     .frame(width: 3, height: CGFloat((value + 2.0) / 4.0) * 104)
                 Circle().fill(Color.yellow)
                     .frame(width: 13, height: 13)
-                    .offset(y: CGFloat((value + 2.0) / 4.0) * 104 - 52)
+                    // 底对齐坐标：圆点中心始终贴合黄色填充顶端（距底 f*104）
+                    .offset(y: 6.5 - CGFloat((value + 2.0) / 4.0) * 104)
             }
             .frame(width: 34, height: 104)
             .contentShape(Rectangle())
@@ -329,11 +330,6 @@ struct AspectMask: View {
     }
 }
 
-struct ViewSizeKey: PreferenceKey {
-    static var defaultValue: CGSize = .zero
-    static func reduce(value: inout CGSize, nextValue: () -> CGSize) { value = nextValue() }
-}
-
 @MainActor
 final class LevelSensor: ObservableObject {
     @Published var isLevel = false
@@ -375,7 +371,6 @@ struct ContentView: View {
     @State private var showParameters = false
     @State private var showAspectPicker = false
     @State private var pinchBaseZoom: CGFloat = 1.0
-    @State private var viewSize: CGSize = .zero
     @State private var zoomHUD: CGFloat?
     @State private var zoomHideItem: DispatchWorkItem?
     @State private var toastText: String?
@@ -392,13 +387,6 @@ struct ContentView: View {
         ZStack {
             PreviewView(layer: camera.previewLayer)
                 .ignoresSafeArea()
-
-            // 读取取景尺寸（不挡触摸），供对焦框与调亮滑条绝对定位
-            GeometryReader { g in
-                Color.clear.preference(key: ViewSizeKey.self, value: g.size)
-            }
-            .onPreferenceChange(ViewSizeKey.self) { viewSize = $0 }
-            .allowsHitTesting(false)
 
             GestureHostView(
                 previewLayer: camera.previewLayer,
@@ -441,21 +429,38 @@ struct ContentView: View {
             if showGrid { GridOverlay().allowsHitTesting(false) }
             if camera.aspectRatio != .fourThree { AspectMask(ratio: camera.aspectRatio.ratio) }
 
-            // 对焦框 + 旁边调亮滑条（仅按需出现）
-            if let pt = camera.focusIndicator, viewSize != .zero {
-                let x = pt.x * viewSize.width
-                let y = pt.y * viewSize.height
-                let onRight = pt.x < 0.72
-                Rectangle()
-                    .stroke(Color.yellow, lineWidth: 1.6)
-                    .frame(width: 64, height: 64)
-                    .position(x: x, y: y)
-                    .allowsHitTesting(false)
-                VerticalEVSlider(value: $evDelta, onInteract: { camera.keepFocusIndicatorVisible() })
-                    .position(x: x + (onRight ? 64 : -64), y: y)
-                    .onChange(of: evDelta) { new in
-                        if let p = selectedPreset { camera.setLiveEV(new, preset: p) }
-                    }
+            // 对焦框 + 旁边调亮滑条（仅按需出现；全屏坐标并约束在安全区内）
+            if let pt = camera.focusIndicator {
+                GeometryReader { g in
+                    let w = g.size.width
+                    let h = g.size.height
+                    let topInset = g.safeAreaInsets.top
+                    let bottomInset = g.safeAreaInsets.bottom
+                    let x = pt.x * w
+                    let y = pt.y * h
+
+                    Rectangle()
+                        .stroke(Color.yellow, lineWidth: 1.6)
+                        .frame(width: 64, height: 64)
+                        .position(x: x, y: y)
+                        .allowsHitTesting(false)
+
+                    let sliderW: CGFloat = 48
+                    let sliderH: CGFloat = 152
+                    let loY = topInset + 106 + sliderH / 2
+                    let hiY = h - bottomInset - 180 - sliderH / 2
+                    let clampedY = min(max(y, min(loY, hiY)), max(loY, hiY))
+                    let preferRight = x < w * 0.62
+                    let rawX = x + (preferRight ? 64 : -64)
+                    let clampedX = min(max(rawX, sliderW / 2 + 8), w - sliderW / 2 - 8)
+
+                    VerticalEVSlider(value: $evDelta, onInteract: { camera.keepFocusIndicatorVisible() })
+                        .position(x: clampedX, y: clampedY)
+                        .onChange(of: evDelta) { new in
+                            if let p = selectedPreset { camera.setLiveEV(new, preset: p) }
+                        }
+                }
+                .ignoresSafeArea()
             }
 
             // 水平仪：仅横平时短暂出现
@@ -650,7 +655,8 @@ struct ContentView: View {
             shotCount += 1
         }
         .onReceive(camera.$statusText) { text in
-            if text.contains("失败") || text.contains("不可用") || text.contains("不支持") || text.contains("权限") {
+            if text.contains("失败") || text.contains("不可用") || text.contains("不支持")
+                || text.contains("权限") || text.contains("降级") || text.contains("避免鬼影") {
                 flashToast(text)
             }
         }
@@ -911,7 +917,7 @@ struct ContentView: View {
                         Text("3 帧平均").tag(Optional(3))
                         Text("5 帧平均").tag(Optional(5))
                     }
-                    Text("仅对静止主体有效；运动抓拍、人像、ProRAW 与长按连拍固定单帧。")
+                    Text("仅对静止静物有效并带帧差检测，检测到移动自动退回最清晰单帧；含人物场景、运动抓拍、ProRAW 与长按连拍固定单帧。")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

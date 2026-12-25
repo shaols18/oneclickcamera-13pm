@@ -113,6 +113,13 @@ struct Preset: Codable, Identifiable {
         shutter.mode == "manual" || lockStrategy == "shutter_priority" || lockStrategy == "stage_locked"
     }
 
+    /// hybrid/auto 场景声明了 ISO 与快门边界：取景时保持连续 AE，
+    /// 拍照瞬间按收敛后的测光值做「有界曝光」限幅（保亮度、优先防糊）。
+    var hasBoundedExposure: Bool {
+        !usesCustomExposure && (iso.minValue != nil || iso.maxValue != nil ||
+                                shutter.minSeconds != nil || shutter.maxSeconds != nil)
+    }
+
     var usesSpeedQuality: Bool {
         qualityPrioritization == "speed"
     }
