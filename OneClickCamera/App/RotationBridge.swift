@@ -1,19 +1,21 @@
 import SwiftUI
 import UIKit
-import QuartzCore
 
-/// v0.9 旋转补偿：让取景内容相对世界保持不动（与原生相机一致）。
+/// v0.9.1 旋转补偿：让取景内容相对世界不动（与原生相机一致）。
 ///
-/// 根因：`AVCaptureConnection.videoRotationAngle` 只有 0/90/180/270 四个离散值，
-/// 且只由 AVFoundation 自己施加 layer 变换，不在系统界面旋转动画的事务里。
-/// 转屏时窗口连续旋转，而连接角要等界面转完才跳变，取景画面必然先跟着手机
-/// 歪一整段，再被硬拉回正——这就是 v0.6～v0.8 一直没解决的那一下。
+/// 为什么必须是这条架构：
+///  · `AVCaptureConnection.videoRotationAngle` 只有 0/90/180/270 四个合法值
+///    （Apple 文档明确，其它值抛 NSInvalidArgumentException），无法连续跟随；
+///  · SwiftUI 的横竖屏切换是重新布局，不对外层视图施加 transform，
+///    所以在视图层级里读不到连续旋转角（v0.9 路线已实测失败）；
+///  · 唯一能与系统旋转动画共用同一条时间曲线的，是转场协调器
+///    `UIViewControllerTransitionCoordinator`。
 ///
-/// v0.9 的做法（不依赖任何回调转发，只读画面事实）：
-///   1. CADisplayLink 逐帧读取预览容器及其祖先层 presentation 的实际旋转角；
-///   2. 发现界面开始旋转，就把预览容器反向旋转同样角度，逐帧抵消；
-///   3. 同时容器放大到屏幕对角线，保证任意角度都盖满屏幕、不露黑角；
-///   4. 界面摆正那一帧，把连接角切到目标角、容器 transform 归零（净角度 0，画面不跳）。
+/// 做法：用一个透明探测控制器接收 `viewWillTransition(to:with:)`，在
+/// `animate(alongsideTransition:)` 里给预览容器施加与 `targetTransform` 严格
+/// 反向的旋转，两者逐帧抵消；转场结束在同一事务里把连接角切到目标角、
+/// 容器归零，净角度为 0，画面不跳。若拿不到协调器，退到设备方向通知 +
+/// 与系统一致时长（0.35s）的动画兜底。
 @MainActor
 final class RotationBridge: ObservableObject {
     static let shared = RotationBridge()
@@ -21,78 +23,155 @@ final class RotationBridge: ObservableObject {
     weak var camera: CameraService?
     weak var previewContainer: CameraPreviewContainer?
 
-    /// 转场期间为 true：SwiftUI 的横竖排布局与几何冻结，结束后一次性落定
-    @Published private(set) var isTransitioning = false
+    /// 故意不加 @Published：转场期间频繁翻转会引起 SwiftUI 重绘抖动。
+    /// 预览容器直接读这个值，不需要走 SwiftUI 依赖系统。
+    private(set) var isTransitioning = false
 
-    private var link: CADisplayLink?
-    private var compensating = false
-    private var startedAt: CFTimeInterval = 0
+    private var probe: RotationProbeController?
+    private weak var hostWindow: UIWindow?
+    private var lastOrientation: UIInterfaceOrientation = .portrait
+    private var observer: NSObjectProtocol?
+    private var generating = false
 
     private init() {}
 
-    func start() {
-        guard link == nil else { return }
-        let l = CADisplayLink(target: self, selector: #selector(tick))
-        l.add(to: .main, forMode: .common)
-        link = l
-    }
+    // MARK: - 安装
 
-    func stop() {
-        link?.invalidate()
-        link = nil
-    }
+    func install(in window: UIWindow) {
+        guard hostWindow !== window else { return }
+        hostWindow = window
+        lastOrientation = currentOrientation()
 
-    /// 预览容器及其所有祖先上实际施加的最大 z 轴旋转角（弧度）。
-    /// 系统把旋转动画放在哪一层都能读到，且是 presentation 值，逐帧连续。
-    private func currentRotation() -> CGFloat {
-        guard let start = previewContainer else { return 0 }
-        var best: CGFloat = 0
-        var node: UIView? = start.superview
-        while let v = node {
-            if let pres = v.layer.presentation() {
-                // CATransform3D 用 m11/m12 表示 xy 平面的旋转分量
-                let t = pres.transform
-                let a = atan2(t.m12, t.m11)
-                if abs(a) > abs(best) { best = a }
+        if observer == nil {
+            observer = NotificationCenter.default.addObserver(
+                forName: UIDevice.orientationDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated { RotationBridge.shared.orientationChanged() }
             }
-            node = v.superview
         }
-        return best
+        if !generating {
+            UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+            generating = true
+        }
+
+        guard probe == nil, let root = window.rootViewController else { return }
+        let p = RotationProbeController()
+        p.view.frame = window.bounds
+        p.view.isUserInteractionEnabled = false
+        p.view.backgroundColor = .clear
+        p.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        root.addChild(p)
+        window.insertSubview(p.view, at: 0)
+        p.didMove(toParent: root)
+        probe = p
     }
 
-    @objc private func tick() {
+    // MARK: - 首选触发：系统转场协调器
+
+    func handleWillTransition(coordinator: UIViewControllerTransitionCoordinator) {
+        guard !isTransitioning else { return }
+        let t = coordinator.targetTransform
+        let delta = atan2(t.b, t.a)
+        guard abs(delta) > 0.01 else { return }
         guard let container = previewContainer else { return }
-        let theta = currentRotation()
 
-        if !compensating {
-            // 界面刚开始转：进入补偿
-            if abs(theta) > 0.035 {
-                compensating = true
-                startedAt = CACurrentMediaTime()
-                isTransitioning = true
-                camera?.freezePreviewRotation()
-                container.beginCounterRotation()
-                container.applyCounterRotation(angle: -theta)
+        isTransitioning = true
+        camera?.freezePreviewRotation()
+        container.beginCounterRotation()
+
+        coordinator.animate(alongsideTransition: { _ in
+            container.setCounterTransform(angle: -delta)
+        }, completion: { [weak self] _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.finishCompensation() }
             }
-            return
-        }
+        })
+    }
 
-        if abs(theta) > 0.012 {
-            container.applyCounterRotation(angle: -theta)
-            // 超过 1.2s 仍未摆正，说明读不到有效角度，强制归位避免卡死
-            if CACurrentMediaTime() - startedAt > 1.2 { finish(container: container) }
-        } else {
-            finish(container: container)
+    // MARK: - 兜底触发：设备方向通知
+
+    private func orientationChanged() {
+        DispatchQueue.main.async {
+            let new = self.currentOrientation()
+            let old = self.lastOrientation
+            guard new != old else { return }
+            self.lastOrientation = new
+            guard !self.isTransitioning, let container = self.previewContainer else { return }
+
+            let delta = Self.angle(for: new) - Self.angle(for: old)
+            guard abs(delta) > 0.01 else { return }
+
+            self.isTransitioning = true
+            self.camera?.freezePreviewRotation()
+            container.beginCounterRotation()
+            UIView.animate(withDuration: 0.35, delay: 0,
+                           options: [.curveEaseInOut, .beginFromCurrentState]) {
+                container.setCounterTransform(angle: -delta)
+            } completion: { _ in
+                MainActor.assumeIsolated { self.finishCompensation() }
+            }
         }
     }
 
-    private func finish(container: CameraPreviewContainer) {
-        compensating = false
+    // MARK: - 归位
+
+    private func finishCompensation() {
+        guard isTransitioning else { return }
+        // 容器归零与连接角切换在同一帧完成（禁动画），净旋转变化为 0，画面不跳
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        previewContainer?.finishCounterRotation()
         camera?.commitPreviewRotationAfterTransition()
-        container.finishCounterRotation()
         CATransaction.commit()
         isTransitioning = false
+        lastOrientation = currentOrientation()
+    }
+
+    // MARK: - 工具
+
+    private func currentOrientation() -> UIInterfaceOrientation {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?.interfaceOrientation ?? .portrait
+    }
+
+    /// 界面方向对应的屏幕内旋转角（顺时针为正）
+    private static func angle(for o: UIInterfaceOrientation) -> CGFloat {
+        switch o {
+        case .portrait:           return 0
+        case .landscapeRight:     return .pi / 2
+        case .portraitUpsideDown: return .pi
+        case .landscapeLeft:      return -.pi / 2
+        default:                  return 0
+        }
+    }
+}
+
+/// 透明探测控制器：只做一件事——接住系统横竖屏转场的协调器
+final class RotationProbeController: UIViewController {
+    override var shouldAutorotate: Bool { true }
+
+    override func viewWillTransition(to size: CGSize,
+                                     with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        MainActor.assumeIsolated {
+            RotationBridge.shared.handleWillTransition(coordinator: coordinator)
+        }
+    }
+}
+
+/// 挂在 SwiftUI 上的透明锚点：等真正上窗后，把探测控制器装到根控制器下
+struct RotationProbeInstaller: UIViewRepresentable {
+    func makeUIView(context: Context) -> ProbeAnchorView { ProbeAnchorView() }
+    func updateUIView(_ uiView: ProbeAnchorView, context: Context) {}
+}
+
+final class ProbeAnchorView: UIView {
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard let w = window else { return }
+        MainActor.assumeIsolated { RotationBridge.shared.install(in: w) }
     }
 }

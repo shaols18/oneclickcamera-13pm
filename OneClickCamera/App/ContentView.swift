@@ -94,12 +94,10 @@ final class CameraPreviewContainer: UIView {
         CATransaction.commit()
     }
 
-    /// 逐帧反向旋转：由 CADisplayLink 驱动，必须禁隐式动画，避免叠加 0.25s 插值
-    func applyCounterRotation(angle: CGFloat) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+    /// 反向旋转：由转场协调器/兜底动画驱动，动画曲线与系统转场一致，
+    /// 因此这里必须保留隐式动画（不禁用），才能逐帧平滑抵消。
+    func setCounterTransform(angle: CGFloat) {
         transform = CGAffineTransform(rotationAngle: angle)
-        CATransaction.commit()
     }
 
     /// 转场落定：transform 归零 + 尺寸回到实际屏幕，与连接角切换在同一帧完成
@@ -128,7 +126,6 @@ struct PreviewView: UIViewRepresentable {
         v.spinView.onWindowAttach = onWindowAttach
         v.spinView.update(size: geometry.previewLayerRect.size)
         RotationBridge.shared.previewContainer = v.spinView
-        RotationBridge.shared.start()
         return v
     }
 
@@ -475,7 +472,7 @@ struct ContentView: View {
     @Binding var deepLinkPresetID: String?
     @StateObject private var camera = CameraService()
     @StateObject private var level = LevelSensor()
-    @ObservedObject private var rotationBridge = RotationBridge.shared
+    private let rotationBridge = RotationBridge.shared
 
     @State private var store: PresetStore?
     @State private var loadError: String?
@@ -515,6 +512,11 @@ struct ContentView: View {
                                       sensorIsPortrait: camera.orientation.sensorIsPortrait)
             let notchOnRight = camera.orientation.notchOnRight
             ZStack {
+                // 透明锚点：等 SwiftUI 上窗后把旋转探测 VC 挂到窗口
+                RotationProbeInstaller()
+                    .frame(width: 1, height: 1)
+                    .allowsHitTesting(false)
+
                 PreviewView(layer: camera.previewLayer, geometry: geom,
                             onWindowAttach: { camera.attachRotationObserver() })
                     .ignoresSafeArea()
