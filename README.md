@@ -1,8 +1,16 @@
-# 一键拍照 13PM（v0.4：有界曝光 + 无鬼影）
+# 一键拍照 13PM（v0.5：全画幅所见即所得 + 横屏原生手感 + 人像方向）
 
 iPhone 13 Pro Max 单机型、纯端侧「一键套用场景预设并拍照」App。**不联网、不调云端模型、照片直接进相册**，全部参数来自随包内置的 `presets_13pm_v0.1.json`（当前内容 `v0.5_bounded_exposure_and_ghostfree`：11 个场景）。
 
-> 状态：**v0.4 待真机覆盖重签与标定**。由 Codemagic 免费云端编未签名 IPA，Windows 端 Sideloadly 覆盖安装；Bundle ID 固定 `com.oneclickcamera.app`，每 7 天同 Apple ID 覆盖重签不丢标定数据。
+> 状态：**v0.5 待真机覆盖重签与标定**。由 Codemagic 免费云端编未签名 IPA，Windows 端 Sideloadly 覆盖安装；Bundle ID 固定 `com.oneclickcamera.app`，每 7 天同 Apple ID 覆盖重签不丢标定数据。
+
+## v0.5（预览与成片统一、横屏布局、人像方向）
+
+- **全画幅所见即所得**：新增 `CameraGeometry.swift` 作为预览层、遮罩、九宫格、水平仪、点按对焦与成片裁切的单一几何源。4:3 显示完整传感器（不裁、不重编码）；1:1 与 16:9 的预览裁切比例与成片完全一致。九宫格与水平仪跟随有效画幅，不再画在全屏。
+- **16:9 按设备方向解释**：横持为 16:9、竖持为 9:16，与原生相机一致；此前竖持裁成居中横条的问题已修正。
+- **横屏原生手感**：横屏切右侧竖排控件——快门在右侧中部、`.5 / 1x / 3` 档位竖排其上方、缩略图与场景入口在左下、设置/场景/参数收在左上；顶部与底部渐变换成左右渐变，取景中部不再被控件压住。小太阳调亮滑条改为按有效画幅动态 clamp，横屏不再顶到工具条。
+- **人像方向修复**：`PortraitRenderer` 的 `CIImage(image:)` 已按 EXIF 旋正，输出改为 `.up`，消除横拍二次旋转 90°；深度图 mask 先按同一 EXIF orientation 旋正再缩放对齐，修复竖拍虚化错位与横拍方向不对应。
+- **拍照参数链路与白板基线未动**：4:3 单帧、+0.7EV、AWB、有界曝光、去鬼影规则全部保持 v0.4 原样。
 
 ## v0.4（参数真正落地、去鬼影、修调亮标记）
 
@@ -30,7 +38,8 @@ OneClickCamera13PM/
 ├── .github/workflows/build-unsigned.yml     # macOS runner 编未签名 IPA
 ├── OneClickCamera/
 │   ├── App/OneClickCameraApp.swift          # App 入口 + 深链 oneclickcamera://preset/<id>
-│   ├── App/ContentView.swift                # 10 场景、原生手势与控件、一键快门/连拍、评分/废片标记
+│   ├── App/ContentView.swift                # 11 场景、横竖屏布局、原生手势与控件、一键快门/连拍、评分/废片标记
+│   ├── App/CameraGeometry.swift             # 预览层/遮罩/九宫格/成片裁切的单一几何源
 │   ├── Camera/CameraService.swift           # AVFoundation 会话、变焦/对焦/AE-AF 锁定、曝光/白平衡、定时/画幅/存相册
 │   ├── Camera/PresetStore.swift             # 预设 JSON 解码 + 硬件能力校验
 │   ├── Camera/CalibrationLog.swift          # 本地 CSV 标定日志（含 zoom_factor）

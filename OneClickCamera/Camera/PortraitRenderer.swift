@@ -74,11 +74,12 @@ enum PortraitRenderer {
         let extent = baseCI.extent
         var result = baseCI
 
-        // 1. 景深虚化
+        // 1. 景深虚化（深度图需按照片 EXIF 方向旋正后才能与 CIImage 对齐）
         if blur != .off,
            let mask = makeDepthMask(depthData: depthData,
                                     focusDistance: focusDistance,
-                                    targetSize: extent.size) {
+                                    targetSize: extent.size,
+                                    orientation: source.imageOrientation) {
             let radius = extent.width * blur.radiusFactor
             let blurred = baseCI.clampedToExtent().applyingFilter("CIGaussianBlur",
                                                                   parameters: ["inputRadius": radius])
@@ -96,14 +97,17 @@ enum PortraitRenderer {
             result = applyLightBeauty(to: result, strength: min(max(beautyStrength, 0), 1))
         }
 
+        // CIImage(image:) 已按 source.imageOrientation 旋正像素，输出必须为 .up，
+        // 否则横拍时贴回原 orientation 会让成片再旋转 90°。
         guard let outCG = ciContext.createCGImage(result, from: extent) else { return source }
-        return UIImage(cgImage: outCG, scale: source.scale, orientation: source.imageOrientation)
+        return UIImage(cgImage: outCG, scale: source.scale, orientation: .up)
     }
 
     /// 生成与照片同尺寸的灰度 mask：黑 = 清晰（焦点附近），白 = 虚化（远离焦点）
     private static func makeDepthMask(depthData: AVDepthData,
                                       focusDistance: Float,
-                                      targetSize: CGSize) -> CIImage? {
+                                      targetSize: CGSize,
+                                      orientation: UIImage.Orientation) -> CIImage? {
         let fd = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         let buf = fd.depthDataMap
         let w = CVPixelBufferGetWidth(buf)
@@ -152,9 +156,14 @@ enum PortraitRenderer {
         }
 
         let rawMask = CIImage(cvPixelBuffer: maskBuf)
-        let scaleX = targetSize.width / CGFloat(w)
-        let scaleY = targetSize.height / CGFloat(h)
-        return rawMask.applyingFilter("CILanczosScaleTransform", parameters: [
+            .oriented(forExifOrientation: Int32(orientation.rawValue))
+        let orientedExtent = rawMask.extent
+        let normalized = rawMask.transformed(
+            by: CGAffineTransform(translationX: -orientedExtent.origin.x,
+                                  y: -orientedExtent.origin.y))
+        let scaleX = targetSize.width / max(orientedExtent.width, 1)
+        let scaleY = targetSize.height / max(orientedExtent.height, 1)
+        return normalized.applyingFilter("CILanczosScaleTransform", parameters: [
             "inputScale": scaleX,
             "inputAspectRatio": scaleY / max(scaleX, 0.0001)
         ])

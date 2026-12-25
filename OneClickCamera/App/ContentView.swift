@@ -7,31 +7,43 @@ import CoreMotion
 
 final class CameraPreviewContainer: UIView {
     private let previewLayer: AVCaptureVideoPreviewLayer
+    private var targetRect: CGRect = .zero
 
     init(previewLayer: AVCaptureVideoPreviewLayer) {
         self.previewLayer = previewLayer
         super.init(frame: .zero)
         backgroundColor = .black
+        clipsToBounds = true
         previewLayer.videoGravity = .resizeAspectFill
         layer.addSublayer(previewLayer)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    func update(rect: CGRect) {
+        targetRect = rect
+        setNeedsLayout()
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        previewLayer.frame = bounds
+        previewLayer.frame = targetRect.isEmpty ? bounds : targetRect
     }
 }
 
 struct PreviewView: UIViewRepresentable {
     let layer: AVCaptureVideoPreviewLayer
+    let geometry: CameraGeometry
 
     func makeUIView(context: Context) -> CameraPreviewContainer {
-        CameraPreviewContainer(previewLayer: layer)
+        let v = CameraPreviewContainer(previewLayer: layer)
+        v.update(rect: geometry.previewLayerRect)
+        return v
     }
 
-    func updateUIView(_ uiView: CameraPreviewContainer, context: Context) {}
+    func updateUIView(_ uiView: CameraPreviewContainer, context: Context) {
+        uiView.update(rect: geometry.previewLayerRect)
+    }
 }
 
 // MARK: - 全屏手势宿主（捏合 / 点按对焦 / 双击切焦段 / 长按锁 AE-AF）
@@ -77,7 +89,11 @@ final class GestureHost: UIView {
         let w = max(bounds.width, 1)
         let h = max(bounds.height, 1)
         let norm = CGPoint(x: loc.x / w, y: loc.y / h)
-        let device = previewLayer?.captureDevicePointConverted(fromLayerPoint: loc) ?? norm
+        // captureDevicePointConverted 需要 previewLayer 自身坐标系的点，
+        // 而定位手势坐标来自全屏宿主键；previewLayer.frame 可能超出屏幕。
+        let origin = previewLayer?.frame.origin ?? .zero
+        let layerPoint = CGPoint(x: loc.x - origin.x, y: loc.y - origin.y)
+        let device = previewLayer?.captureDevicePointConverted(fromLayerPoint: layerPoint) ?? norm
         return (norm, device)
     }
 
@@ -286,44 +302,39 @@ struct VerticalEVSlider: View {
 // MARK: - 构图辅助
 
 struct GridOverlay: View {
+    let rect: CGRect
     var body: some View {
-        GeometryReader { g in
-            let w = g.size.width
-            let h = g.size.height
-            Path { p in
-                for i in 1..<3 {
-                    let x = w * CGFloat(i) / 3
-                    p.move(to: CGPoint(x: x, y: 0))
-                    p.addLine(to: CGPoint(x: x, y: h))
-                    let y = h * CGFloat(i) / 3
-                    p.move(to: CGPoint(x: 0, y: y))
-                    p.addLine(to: CGPoint(x: w, y: y))
-                }
+        Path { p in
+            for i in 1..<3 {
+                let x = rect.minX + rect.width * CGFloat(i) / 3
+                p.move(to: CGPoint(x: x, y: rect.minY))
+                p.addLine(to: CGPoint(x: x, y: rect.maxY))
+                let y = rect.minY + rect.height * CGFloat(i) / 3
+                p.move(to: CGPoint(x: rect.minX, y: y))
+                p.addLine(to: CGPoint(x: rect.maxX, y: y))
             }
-            .stroke(Color.white.opacity(0.26), lineWidth: 0.7)
         }
+        .stroke(Color.white.opacity(0.26), lineWidth: 0.7)
+        .allowsHitTesting(false)
     }
 }
 
 struct AspectMask: View {
-    let ratio: CGFloat
+    let geometry: CameraGeometry
     var body: some View {
         GeometryReader { g in
             let w = g.size.width
             let h = g.size.height
-            let boxW = min(w, h * ratio)
-            let boxH = boxW / ratio
-            let x = max((w - boxW) / 2, 0)
-            let y = max((h - boxH) / 2, 0)
+            let c = geometry.cropRect
             let shade = Color.black.opacity(0.55)
             VStack(spacing: 0) {
-                shade.frame(height: y)
+                shade.frame(height: max(c.minY, 0))
                 HStack(spacing: 0) {
-                    shade.frame(width: x)
-                    Color.clear.frame(width: boxW, height: boxH)
-                    shade.frame(width: x)
+                    shade.frame(width: max(c.minX, 0))
+                    Color.clear.frame(width: c.width, height: c.height)
+                    shade.frame(width: max(w - c.maxX, 0))
                 }
-                shade.frame(height: max(h - y - boxH, 0))
+                shade.frame(height: max(h - c.maxY, 0))
             }
         }
         .allowsHitTesting(false)
@@ -384,245 +395,151 @@ struct ContentView: View {
     private var selectedPreset: Preset? { store?.preset(id: selectedID) }
 
     var body: some View {
-        ZStack {
-            PreviewView(layer: camera.previewLayer)
+        GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
+            let geom = CameraGeometry(viewSize: geo.size,
+                                      aspect: camera.aspectRatio,
+                                      isLandscape: isLandscape)
+            ZStack {
+                PreviewView(layer: camera.previewLayer, geometry: geom)
+                    .ignoresSafeArea()
+
+                GestureHostView(
+                    previewLayer: camera.previewLayer,
+                    onTap: { norm, device in
+                        zoomHUD = nil
+                        if camera.focusLockState == .locked {
+                            camera.unlockExposureAndFocus(evDelta: evDelta)
+                        }
+                        camera.focus(at: device, indicatorAt: norm, evDelta: evDelta)
+                    },
+                    onDoubleTap: {
+                        camera.quickToggleZoom()
+                        flashZoomHUD()
+                    },
+                    onLongPress: { norm, device in
+                        zoomHUD = nil
+                        camera.lockExposureAndFocus(at: device, indicatorAt: norm)
+                    },
+                    onPinchBegin: { pinchBaseZoom = camera.displayZoom },
+                    onPinchChange: { scale in
+                        camera.setDisplayZoom(pinchBaseZoom * scale)
+                        zoomHUD = camera.displayZoom
+                    },
+                    onPinchEnd: { flashZoomHUD() }
+                )
                 .ignoresSafeArea()
 
-            GestureHostView(
-                previewLayer: camera.previewLayer,
-                onTap: { norm, device in
-                    zoomHUD = nil
-                    if camera.focusLockState == .locked {
-                        camera.unlockExposureAndFocus(evDelta: evDelta)
+                // 渐变只压控件所在边，避免横屏压暗取景画面
+                if isLandscape {
+                    HStack(spacing: 0) {
+                        LinearGradient(colors: [.black.opacity(0.5), .clear],
+                                       startPoint: .leading, endPoint: .trailing)
+                            .frame(width: 170)
+                        Spacer()
+                        LinearGradient(colors: [.clear, .black.opacity(0.62)],
+                                       startPoint: .leading, endPoint: .trailing)
+                            .frame(width: 150)
                     }
-                    camera.focus(at: device, indicatorAt: norm, evDelta: evDelta)
-                },
-                onDoubleTap: {
-                    camera.quickToggleZoom()
-                    flashZoomHUD()
-                },
-                onLongPress: { norm, device in
-                    zoomHUD = nil
-                    camera.lockExposureAndFocus(at: device, indicatorAt: norm)
-                },
-                onPinchBegin: { pinchBaseZoom = camera.displayZoom },
-                onPinchChange: { scale in
-                    camera.setDisplayZoom(pinchBaseZoom * scale)
-                    zoomHUD = camera.displayZoom
-                },
-                onPinchEnd: { flashZoomHUD() }
-            )
-            .ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                LinearGradient(colors: [.black.opacity(0.55), .clear],
-                               startPoint: .top, endPoint: .bottom)
-                    .frame(height: 130)
-                Spacer()
-                LinearGradient(colors: [.clear, .black.opacity(0.72)],
-                               startPoint: .top, endPoint: .bottom)
-                    .frame(height: 220)
-            }
-            .allowsHitTesting(false)
-            .ignoresSafeArea()
-
-            if showGrid { GridOverlay().allowsHitTesting(false) }
-            if camera.aspectRatio != .fourThree { AspectMask(ratio: camera.aspectRatio.ratio) }
-
-            // 对焦框 + 旁边调亮滑条（仅按需出现；全屏坐标并约束在安全区内）
-            if let pt = camera.focusIndicator {
-                GeometryReader { g in
-                    let w = g.size.width
-                    let h = g.size.height
-                    let topInset = g.safeAreaInsets.top
-                    let bottomInset = g.safeAreaInsets.bottom
-                    let x = pt.x * w
-                    let y = pt.y * h
-
-                    Rectangle()
-                        .stroke(Color.yellow, lineWidth: 1.6)
-                        .frame(width: 64, height: 64)
-                        .position(x: x, y: y)
-                        .allowsHitTesting(false)
-
-                    let sliderW: CGFloat = 48
-                    let sliderH: CGFloat = 152
-                    let loY = topInset + 106 + sliderH / 2
-                    let hiY = h - bottomInset - 180 - sliderH / 2
-                    let clampedY = min(max(y, min(loY, hiY)), max(loY, hiY))
-                    let preferRight = x < w * 0.62
-                    let rawX = x + (preferRight ? 64 : -64)
-                    let clampedX = min(max(rawX, sliderW / 2 + 8), w - sliderW / 2 - 8)
-
-                    VerticalEVSlider(value: $evDelta, onInteract: { camera.keepFocusIndicatorVisible() })
-                        .position(x: clampedX, y: clampedY)
-                        .onChange(of: evDelta) { new in
-                            if let p = selectedPreset { camera.setLiveEV(new, preset: p) }
-                        }
-                }
-                .ignoresSafeArea()
-            }
-
-            // 水平仪：仅横平时短暂出现
-            if level.isLevel {
-                Rectangle()
-                    .fill(Color.white.opacity(0.8))
-                    .frame(height: 1.5)
-                    .padding(.horizontal, 80)
                     .allowsHitTesting(false)
-            }
-
-            if let z = zoomHUD {
-                Text(String(format: "%.1fx", z))
-                    .font(.system(size: 30, weight: .semibold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(.white)
-                    .shadow(radius: 5)
+                    .ignoresSafeArea()
+                } else {
+                    VStack(spacing: 0) {
+                        LinearGradient(colors: [.black.opacity(0.55), .clear],
+                                       startPoint: .top, endPoint: .bottom)
+                            .frame(height: 130)
+                        Spacer()
+                        LinearGradient(colors: [.clear, .black.opacity(0.72)],
+                                       startPoint: .top, endPoint: .bottom)
+                            .frame(height: 220)
+                    }
                     .allowsHitTesting(false)
-            }
-
-            if let c = camera.countdown {
-                Text("\(c)")
-                    .font(.system(size: 84, weight: .light, design: .rounded))
-                    .foregroundStyle(.white)
-                    .shadow(radius: 8)
-                    .allowsHitTesting(false)
-            }
-
-            if let toast = toastText {
-                Text(toast)
-                    .font(.caption)
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(.black.opacity(0.75), in: Capsule())
-                    .allowsHitTesting(false)
-            }
-
-            // 顶部：只有场景名 + 必要选择键
-            VStack(spacing: 8) {
-                HStack {
-                    Button { showOptions = true } label: {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(.black.opacity(0.4), in: Circle())
-                    }
-                    .accessibilityLabel("设置与标定")
-
-                    Spacer()
-
-                    Button { showScenePicker = true } label: {
-                        HStack(spacing: 6) {
-                            Text(selectedPreset?.name ?? "选择场景")
-                                .font(.subheadline.weight(.semibold))
-                                .lineLimit(1)
-                            Image(systemName: "chevron.down")
-                                .font(.caption.weight(.bold))
-                        }
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 9)
-                        .background(.black.opacity(0.5), in: Capsule())
-                    }
-                    .accessibilityLabel("选择拍摄场景")
-
-                    Spacer()
-
-                    Button { showParameters = true } label: {
-                        Image(systemName: camera.lastWarnings.isEmpty ? "info.circle" : "exclamationmark.triangle.fill")
-                            .font(.system(size: 17, weight: .medium))
-                            .foregroundStyle(camera.lastWarnings.isEmpty ? .white : .yellow)
-                            .frame(width: 36, height: 36)
-                            .background(.black.opacity(0.4), in: Circle())
-                    }
-                    .accessibilityLabel("参数与人像调节")
-                }
-                .padding(.horizontal, 14)
-
-                HStack(spacing: 10) {
-                    toolButton(title: flashTitle(), system: flashIcon(), active: camera.flashMode != .off) {
-                        cycleFlash()
-                    }
-                    toolButton(title: timerTitle(), system: "timer", active: camera.timerSeconds > 0) {
-                        cycleTimer()
-                    }
-                    toolButton(title: camera.aspectRatio.rawValue, system: "crop",
-                               active: camera.aspectRatio != .fourThree) {
-                        showAspectPicker = true
-                    }
-                }
-            }
-            .frame(maxHeight: .infinity, alignment: .top)
-            .padding(.top, 4)
-
-            // 底部：镜头档位 + 居中快门 + 缩略图/场景入口
-            VStack(spacing: 14) {
-                HStack(spacing: 14) {
-                    ForEach(LensKey.allCases) { key in
-                        Button { selectLens(key) } label: {
-                            Text(shortLensLabel(key))
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(camera.activeLens == key ? .yellow : .white)
-                                .frame(width: 44, height: 44)
-                                .background(camera.activeLens == key ? .black.opacity(0.6) : .black.opacity(0.32),
-                                            in: Circle())
-                        }
-                        .accessibilityLabel(key.label)
-                    }
+                    .ignoresSafeArea()
                 }
 
-                HStack {
-                    Button { openPhotos() } label: {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 9)
-                                .fill(Color.white.opacity(0.18))
-                                .frame(width: 50, height: 50)
-                            if let img = camera.lastCapturedImage {
-                                Image(uiImage: img)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: 48, height: 48)
-                                    .clipped()
-                                    .cornerRadius(8)
-                            } else {
-                                Image(systemName: "photo")
-                                    .font(.system(size: 20))
-                                    .foregroundStyle(.white)
+                if showGrid { GridOverlay(rect: geom.cropRect) }
+                AspectMask(geometry: geom)
+
+                // 对焦框 + 旁边调亮滑条：按有效画幅动态约束，横竖屏都不越界
+                if let pt = camera.focusIndicator {
+                    GeometryReader { g in
+                        let w = g.size.width
+                        let h = g.size.height
+                        let c = geom.cropRect
+                        let x = pt.x * w
+                        let y = pt.y * h
+
+                        Rectangle()
+                            .stroke(Color.yellow, lineWidth: 1.6)
+                            .frame(width: 64, height: 64)
+                            .position(x: x, y: y)
+                            .allowsHitTesting(false)
+
+                        let sliderW: CGFloat = 48
+                        let sliderH: CGFloat = 152
+                        let loY = c.minY + sliderH / 2 + 6
+                        let hiY = c.maxY - sliderH / 2 - 6
+                        let clampedY = loY <= hiY ? min(max(y, loY), hiY) : c.midY
+                        let preferRight = x < c.midX
+                        let rawX = x + (preferRight ? 64 : -64)
+                        let clampedX = min(max(rawX, c.minX + sliderW / 2 + 6),
+                                           c.maxX - sliderW / 2 - 6)
+
+                        VerticalEVSlider(value: $evDelta, onInteract: { camera.keepFocusIndicatorVisible() })
+                            .position(x: clampedX, y: clampedY)
+                            .onChange(of: evDelta) { new in
+                                if let p = selectedPreset { camera.setLiveEV(new, preset: p) }
                             }
-                        }
                     }
-                    .frame(width: 76, alignment: .leading)
-                    .accessibilityLabel("打开相册")
-
-                    Spacer()
-
-                    ShutterButton(
-                        onTap: { camera.capture(evDelta: evDelta) },
-                        onBurstStart: { camera.startBurst(evDelta: evDelta) },
-                        onBurstEnd: { camera.stopBurst() }
-                    )
-                    .frame(width: 84, height: 84)
-                    .accessibilityLabel("一键拍照，长按连拍")
-
-                    Spacer()
-
-                    Button { showScenePicker = true } label: {
-                        Image(systemName: "square.grid.2x2.fill")
-                            .font(.system(size: 19))
-                            .foregroundStyle(.white)
-                            .frame(width: 50, height: 50)
-                            .background(.black.opacity(0.4), in: Circle())
-                    }
-                    .accessibilityLabel("场景列表")
-                    .frame(width: 76, alignment: .trailing)
+                    .ignoresSafeArea()
                 }
-                .padding(.horizontal, 22)
+
+                // 水平仪：仅横平时短暂出现，居中于有效画幅
+                if level.isLevel {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.8))
+                        .frame(width: geom.cropRect.width * 0.62, height: 1.5)
+                        .position(x: geom.cropRect.midX, y: geom.cropRect.midY)
+                        .allowsHitTesting(false)
+                }
+
+                if let z = zoomHUD {
+                    Text(String(format: "%.1fx", z))
+                        .font(.system(size: 30, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .shadow(radius: 5)
+                        .allowsHitTesting(false)
+                }
+
+                if let c = camera.countdown {
+                    Text("\(c)")
+                        .font(.system(size: 84, weight: .light, design: .rounded))
+                        .foregroundStyle(.white)
+                        .shadow(radius: 8)
+                        .allowsHitTesting(false)
+                }
+
+                if let toast = toastText {
+                    Text(toast)
+                        .font(.caption)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.75), in: Capsule())
+                        .allowsHitTesting(false)
+                }
+
+                if isLandscape {
+                    landscapeControls
+                } else {
+                    portraitControls
+                }
             }
-            .frame(maxHeight: .infinity, alignment: .bottom)
-            .padding(.bottom, 20)
+            .onChange(of: isLandscape) { camera.updateOrientation(isLandscape: $0) }
+            .onAppear { camera.updateOrientation(isLandscape: isLandscape) }
         }
+        .ignoresSafeArea()
         .sheet(isPresented: $showScenePicker) { scenePicker }
         .sheet(isPresented: $showOptions) { optionsSheet }
         .sheet(isPresented: $showParameters) { parametersSheet }
@@ -668,6 +585,196 @@ struct ContentView: View {
             applyScene(p)
             deepLinkPresetID = nil
         }
+    }
+
+    // MARK: - 横竖屏共用控件
+
+    private var settingsButton: some View {
+        Button { showOptions = true } label: {
+            Image(systemName: "gearshape")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(width: 36, height: 36)
+                .background(.black.opacity(0.4), in: Circle())
+        }
+        .accessibilityLabel("设置与标定")
+    }
+
+    private var sceneNameButton: some View {
+        Button { showScenePicker = true } label: {
+            HStack(spacing: 6) {
+                Text(selectedPreset?.name ?? "选择场景")
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.bold))
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(.black.opacity(0.5), in: Capsule())
+        }
+        .accessibilityLabel("选择拍摄场景")
+    }
+
+    private var infoButton: some View {
+        Button { showParameters = true } label: {
+            Image(systemName: camera.lastWarnings.isEmpty ? "info.circle" : "exclamationmark.triangle.fill")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(camera.lastWarnings.isEmpty ? .white : .yellow)
+                .frame(width: 36, height: 36)
+                .background(.black.opacity(0.4), in: Circle())
+        }
+        .accessibilityLabel("参数与人像调节")
+    }
+
+    private var toolRow: some View {
+        HStack(spacing: 10) {
+            toolButton(title: flashTitle(), system: flashIcon(), active: camera.flashMode != .off) {
+                cycleFlash()
+            }
+            toolButton(title: timerTitle(), system: "timer", active: camera.timerSeconds > 0) {
+                cycleTimer()
+            }
+            toolButton(title: camera.aspectRatio.rawValue, system: "crop",
+                       active: camera.aspectRatio != .fourThree) {
+                showAspectPicker = true
+            }
+        }
+    }
+
+    private func lensButton(_ key: LensKey) -> some View {
+        Button { selectLens(key) } label: {
+            Text(shortLensLabel(key))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(camera.activeLens == key ? .yellow : .white)
+                .frame(width: 44, height: 44)
+                .background(camera.activeLens == key ? .black.opacity(0.6) : .black.opacity(0.32),
+                            in: Circle())
+        }
+        .accessibilityLabel(key.label)
+    }
+
+    private var thumbnailButton: some View {
+        Button { openPhotos() } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9)
+                    .fill(Color.white.opacity(0.18))
+                    .frame(width: 50, height: 50)
+                if let img = camera.lastCapturedImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 48, height: 48)
+                        .clipped()
+                        .cornerRadius(8)
+                } else {
+                    Image(systemName: "photo")
+                        .font(.system(size: 20))
+                        .foregroundStyle(.white)
+                }
+            }
+        }
+        .frame(width: 54, height: 50)
+        .accessibilityLabel("打开相册")
+    }
+
+    private var sceneGridButton: some View {
+        Button { showScenePicker = true } label: {
+            Image(systemName: "square.grid.2x2.fill")
+                .font(.system(size: 19))
+                .foregroundStyle(.white)
+                .frame(width: 50, height: 50)
+                .background(.black.opacity(0.4), in: Circle())
+        }
+        .accessibilityLabel("场景列表")
+    }
+
+    private var shutterButton: some View {
+        ShutterButton(
+            onTap: { camera.capture(evDelta: evDelta) },
+            onBurstStart: { camera.startBurst(evDelta: evDelta) },
+            onBurstEnd: { camera.stopBurst() }
+        )
+        .frame(width: 84, height: 84)
+        .accessibilityLabel("一键拍照，长按连拍")
+    }
+
+    // MARK: - 竖屏布局（顶部选择键 + 底部居中快门）
+
+    private var portraitControls: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 8) {
+                HStack {
+                    settingsButton
+                    Spacer()
+                    sceneNameButton
+                    Spacer()
+                    infoButton
+                }
+                .padding(.horizontal, 14)
+                toolRow
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+            .padding(.top, 4)
+
+            VStack(spacing: 14) {
+                HStack(spacing: 14) {
+                    ForEach(LensKey.allCases) { lensButton($0) }
+                }
+                HStack {
+                    thumbnailButton
+                        .frame(width: 76, alignment: .leading)
+                    Spacer()
+                    shutterButton
+                    Spacer()
+                    sceneGridButton
+                        .frame(width: 76, alignment: .trailing)
+                }
+                .padding(.horizontal, 22)
+            }
+            .padding(.bottom, 20)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - 横屏布局（左侧少量工具 + 右侧竖排快门与镜头档位，贴合横握拇指）
+
+    private var landscapeControls: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        settingsButton
+                        sceneNameButton
+                        infoButton
+                    }
+                    toolRow
+                }
+                .padding(.leading, 12)
+                .padding(.top, 6)
+
+                Spacer()
+
+                HStack(spacing: 10) {
+                    thumbnailButton
+                    sceneGridButton
+                }
+                .padding(.leading, 16)
+                .padding(.bottom, 12)
+            }
+
+            Spacer()
+
+            VStack(spacing: 14) {
+                VStack(spacing: 10) {
+                    ForEach(LensKey.allCases) { lensButton($0) }
+                }
+                shutterButton
+            }
+            .padding(.trailing, 16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - 提示与小工具

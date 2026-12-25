@@ -86,6 +86,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     @Published var flashMode: AVCaptureDevice.FlashMode = .off
     @Published var timerSeconds = 0                             // 0 / 3 / 10
     @Published var aspectRatio: PhotoAspect = .fourThree
+    @Published private(set) var isLandscape = false
     @Published var volumeKeyShutter = false
     @Published var nightStackOverride: Int? = nil   // nil = 跟随场景；1/3/5 = 手动指定降噪帧数
 
@@ -112,6 +113,12 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         let wbKelvin: Double
         let evBias: Double
         let quality: String
+    }
+
+    /// 由取景页 GeometryReader 同步当前横竖屏，保证预览/裁切/方向判定同源
+    func updateOrientation(isLandscape: Bool) {
+        guard self.isLandscape != isLandscape else { return }
+        self.isLandscape = isLandscape
     }
 
     // MARK: 生命周期
@@ -943,22 +950,14 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         return (averaged, "已保存（\(shot.datas.count) 帧静止平均降噪）")
     }
 
-    /// 按画幅中心裁剪（4:3 不处理）
-    static func cropImage(_ image: UIImage, aspect: PhotoAspect) -> UIImage {
-        guard aspect != .fourThree else { return image }
+    /// 按 CameraGeometry 同一比例中心裁剪；4:3 完整传感器直接返回原图，不裁不重编码
+    static func cropImage(_ image: UIImage, aspect: PhotoAspect, isLandscape: Bool) -> UIImage {
+        let geo = CameraGeometry(viewSize: CGSize(width: 1000, height: 1000),
+                                 aspect: aspect, isLandscape: isLandscape)
+        let rect = geo.cropRect(inImageSize: image.size)
         let w = image.size.width
         let h = image.size.height
-        let target = aspect.ratio
-        let cropW: CGFloat
-        let cropH: CGFloat
-        if w / h > target {
-            cropH = h
-            cropW = h * target
-        } else {
-            cropW = w
-            cropH = w / target
-        }
-        let rect = CGRect(x: (w - cropW) / 2, y: (h - cropH) / 2, width: cropW, height: cropH)
+        guard rect.width < w - 0.5 || rect.height < h - 0.5 else { return image }
         let format = UIGraphicsImageRendererFormat()
         format.opaque = true
         return UIGraphicsImageRenderer(size: rect.size, format: format).image { _ in
@@ -969,7 +968,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     private func applyAspect(_ data: Data, isRaw: Bool) -> Data {
         guard aspectRatio != .fourThree, !isRaw,
               let image = UIImage(data: data) else { return data }
-        return Self.cropImage(image, aspect: aspectRatio).jpegData(compressionQuality: 0.96) ?? data
+        return Self.cropImage(image, aspect: aspectRatio,
+                              isLandscape: isLandscape).jpegData(compressionQuality: 0.96) ?? data
     }
 
     /// 有界曝光只在拍照那一帧锁 ISO/快门，拍完立刻交还连续 AE，保住取景手感。
@@ -1038,12 +1038,14 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 let blur = self.portraitBlur
                 let beauty = self.beautyStrength
                 let aspect = self.aspectRatio
+                let isLandscape = self.isLandscape
                 DispatchQueue.global(qos: .userInitiated).async {
                     let focus = PortraitRenderer.estimateFocusDistance(depth)
                     let rendered = PortraitRenderer.render(source: rawImage, depthData: depth,
                                                            focusDistance: focus, blur: blur,
                                                            beautyStrength: beauty)
-                    let cropped = CameraService.cropImage(rendered, aspect: aspect)
+                    let cropped = CameraService.cropImage(rendered, aspect: aspect,
+                                                          isLandscape: isLandscape)
                     let out = cropped.jpegData(compressionQuality: 0.96) ?? data
                     DispatchQueue.main.async {
                         Task { @MainActor in
@@ -1123,11 +1125,13 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         let blur = portraitBlur
         let beauty = beautyStrength
         let aspect = aspectRatio
+        let isLandscape = self.isLandscape
         DispatchQueue.global(qos: .userInitiated).async {
             let rendered = PortraitRenderer.render(source: src.image, depthData: src.depthData,
                                                    focusDistance: src.focusDistance, blur: blur,
                                                    beautyStrength: beauty)
-            let cropped = CameraService.cropImage(rendered, aspect: aspect)
+            let cropped = CameraService.cropImage(rendered, aspect: aspect,
+                                                  isLandscape: isLandscape)
             let out = cropped.jpegData(compressionQuality: 0.96)
             DispatchQueue.main.async {
                 Task { @MainActor in
