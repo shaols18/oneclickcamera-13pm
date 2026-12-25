@@ -1,8 +1,16 @@
-# 一键拍照 13PM（v0.3：干净取景 + 人像虚化美颜）
+# 一键拍照 13PM（v0.4：有界曝光 + 无鬼影）
 
-iPhone 13 Pro Max 单机型、纯端侧「一键套用场景预设并拍照」App。**不联网、不调云端模型、照片直接进相册**，全部参数来自随包内置的 `presets_13pm_v0.1.json`（当前内容 `v0.4_clean_viewfinder_and_portrait_bokeh`：10 个复核场景 + 人像虚化美颜）。
+iPhone 13 Pro Max 单机型、纯端侧「一键套用场景预设并拍照」App。**不联网、不调云端模型、照片直接进相册**，全部参数来自随包内置的 `presets_13pm_v0.1.json`（当前内容 `v0.5_bounded_exposure_and_ghostfree`：11 个场景）。
 
-> 状态：**v0.3 待真机覆盖重签与标定**。由 Codemagic 免费云端编未签名 IPA，Windows 端 Sideloadly 覆盖安装；Bundle ID 固定 `com.oneclickcamera.app`，每 7 天同 Apple ID 覆盖重签不丢标定数据。
+> 状态：**v0.4 待真机覆盖重签与标定**。由 Codemagic 免费云端编未签名 IPA，Windows 端 Sideloadly 覆盖安装；Bundle ID 固定 `com.oneclickcamera.app`，每 7 天同 Apple ID 覆盖重签不丢标定数据。
+
+## v0.4（参数真正落地、去鬼影、修调亮标记）
+
+- **9 个 hybrid/auto 场景的 ISO/快门边界真正生效**：取景保持连续 AE + EV；拍照前等 120ms 测光收敛后采样，若 ISO/快门越界则按「防糊优先、保亮度、必要时 ISO 适度放宽（至多 4×/12800）」限幅锁定这一帧，拍完立即恢复连续 AE。未越界时不打断 AE 收敛。`document_scan` 的单帧、+0.7EV、AWB 基线保持不变。
+- **彻底消除无配准叠帧鬼影**：所有含人物场景（白天人像、逆光、室内暖光、夜景人像、人像虚化）强制单帧；夜景人像快门上限收紧到 1/30s、远处暗光长焦收紧到 1/80s；仅「远处暗光 / 长焦静物」保留 3 帧平均，并加 64×64 灰度帧差运动检测（相邻帧差 >12 自动退回最清晰单帧）。
+- **小太阳调亮滑条修复**：黄色圆点改为与轨道/填充统一底对齐坐标，中心始终贴合填充顶端、不再飞出轨道；对焦框旁滑条改全屏坐标系并约束在顶部工具行、底部快门栏与安全区之间。
+- **ProRAW 降级提示**：非 4:3 画幅或叠帧时自动降级 HEIF 并在参数面板/短提示中写明原因；custom 场景拍照前同样等待 AE 收敛再采样 ISO。
+- **不加任何来源标识**：照片不写 EXIF 机型/参数，保持与 iPhone 原生盲盒对比。
 
 ## v0.3（对齐原生相机，屏幕归取景）
 
@@ -37,7 +45,7 @@ OneClickCamera13PM/
 
 1. **只用实体镜头**：`builtInWideAngleCamera` / `builtInUltraWideCamera` / `builtInTelephotoCamera`；禁用 `builtInTripleCamera` 等虚拟融合设备（官方不支持 `.custom` 曝光与自定义白平衡锁定）。
 2. **AVFoundation 不支持「只锁 ISO、快门自动」或「只锁快门、ISO 自动」**：`setExposureModeCustom(duration:iso:)` 必须同时给两者。本实现按场景分级：
-   - `hybrid` / `auto` 场景（1～6、8）→ `.continuousAutoExposure` + `setExposureTargetBias(ev_bias + 微调)`，锁 WB 与连续 AF，保留 `.balanced` 深度融合与夜景多帧；界面会提示「已降级为自动测光 + EV 补偿」。
+   - `hybrid` / `auto` 场景（1～6、8、10、11）→ 取景用 `.continuousAutoExposure` + `setExposureTargetBias(ev_bias + 微调)`；拍照瞬间按预设 ISO/快门区间做有界限幅（见 v0.4），未越界则不改曝光模式，不打断 AE。
    - `shutter_priority` / `stage_locked` 场景（7 运动、9 演唱会）→ 每次拍摄前先用自动测光采样 ISO，钳制到预设与 `activeFormat` 范围，再与预设快门一起 `.custom` 锁定，并强制 `photoQualityPrioritization = .speed`，防止暗光多帧融合覆盖手动值。
 3. **白平衡 K 值**：AVFoundation 无直接写 K 的入口，按 `deviceWhiteBalanceGains(for: WhiteBalanceTemperatureAndTintValues(temperature: K, tint: 0))` 换算 → 每通道 clamp 到 `[1.0, maxWhiteBalanceGain]` → 按最小通道归一化 → `setWhiteBalanceModeLocked(with:)`。**K 值冷暖方向须按 `presets_13pm_v0.1.json` 的 `global_rules.white_balance_direction_check` 在真机用灰卡确认**，配置层不臆断。
 4. **ProRAW**：查询 `photoOutput.isAppleProRAWSupported` 后启用，用 `availableRawPhotoPixelFormatTypes` 中的 Apple ProRAW 格式并同时输出 HEVC 处理图；运动与演唱会等 `.speed` 场景自动关闭 ProRAW。
@@ -71,5 +79,5 @@ OneClickCamera13PM/
 ## 最可能在真机上出问题的 3 个点
 
 1. **白平衡 K 方向**：Apple 的 `temperature` 换算在不同机型/光源下与直觉可能相反，必须先用灰卡在 5500K / 6500K 各拍一张验证，再决定是否反转映射。
-2. **快门优先场景的 ISO 采样时机**：`.continuousAutoExposure` 期间 `device.iso` 可能尚未收敛就切到 `.custom`，导致首帧偏亮/偏暗；若出现，在 `CameraService.applyPreset` 采样前增加 100～200ms 稳定等待或用 KVO 观察 `device.iso`。
+2. **有界曝光的 ISO 采样时机**：v0.4 已在 `prepareCaptureExposure` 中先设 EV、等待 120ms 再采样，避免锁到旧 ISO；若现场仍出现首帧偏差，可在真机 CSV 里看 `actual_iso / actual_shutter_s` 再调等待时长。
 3. **Sideloadly / iOS 版本兼容**：若 13 Pro Max 已升级到较新 iOS 且 Sideloadly 报 `Invalid file`，改用 AltStore/AltServer 侧载，仍为免费 7 天一签。

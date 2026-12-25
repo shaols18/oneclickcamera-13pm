@@ -475,7 +475,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 if !setExposureBiasIfSupported(bias, device: device) {
                     warnings.append("当前镜头不支持曝光补偿，已忽略 EV \(bias)")
                 }
-                let sampledISO = clamp(device.iso, caps.isoMin, caps.isoMax)
+                let sampledISO = Self.clamp(device.iso, caps.isoMin, caps.isoMax)
                 let targetISO = clampISO(sampledISO, preset: preset, caps: caps)
                 let targetShutter = clampShutter(preset.shutter.seconds ?? (1.0 / 200.0), caps: caps)
 
@@ -566,7 +566,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         let lo = device.minExposureTargetBias
         let hi = device.maxExposureTargetBias
         guard lo < hi else { return false }
-        device.setExposureTargetBias(clamp(bias, lo, hi), completionHandler: nil)
+        device.setExposureTargetBias(Self.clamp(bias, lo, hi), completionHandler: nil)
         return true
     }
 
@@ -575,8 +575,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         var hi = caps.isoMax
         if let mn = preset.iso.minValue { lo = max(lo, Float(mn)) }
         if let mx = preset.iso.maxValue { hi = min(hi, Float(mx)) }
-        if lo > hi { return clamp(value, caps.isoMin, caps.isoMax) }
-        return clamp(value, lo, hi)
+        if lo > hi { return Self.clamp(value, caps.isoMin, caps.isoMax) }
+        return Self.clamp(value, lo, hi)
     }
 
     private func clampShutter(_ seconds: Double, caps: DeviceCapabilities) -> Double {
