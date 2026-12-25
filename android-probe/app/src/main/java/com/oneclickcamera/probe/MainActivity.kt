@@ -310,23 +310,15 @@ class MainActivity : Activity() {
         }
         if (Build.VERSION.SDK_INT >= 28) {
             try {
-                val depthConfigs = c.get(CameraCharacteristics.DEPTH_AVAILABLE_DEPTH_STREAM_CONFIGURATIONS)
                 sb.append("depthIsExclusive: ${c.get(CameraCharacteristics.DEPTH_DEPTH_IS_EXCLUSIVE)}\n")
-                dumpSizes(sb, "DEPTH16", depthSizes(depthConfigs, ImageFormat.DEPTH16))
-                dumpSizes(sb, "DEPTH_POINT_CLOUD", depthSizes(depthConfigs, ImageFormat.DEPTH_POINT_CLOUD))
-                dumpSizes(sb, "DEPTH_JPEG", depthSizes(depthConfigs, ImageFormat.DEPTH_JPEG))
+                dumpSizes(sb, "DEPTH16", map?.getOutputSizes(ImageFormat.DEPTH16))
+                dumpSizes(sb, "DEPTH_POINT_CLOUD", map?.getOutputSizes(ImageFormat.DEPTH_POINT_CLOUD))
+                dumpSizes(sb, "DEPTH_JPEG", map?.getOutputSizes(ImageFormat.DEPTH_JPEG))
             } catch (e: Exception) {
                 sb.append("depthConfigs: ERROR ${e.message}\n")
             }
         }
         sb.append("\n")
-    }
-
-    private fun depthSizes(
-        configs: Array<android.hardware.camera2.params.StreamConfiguration>?,
-        format: Int
-    ): Array<Size>? {
-        return configs?.filter { !it.isInput && it.format == format }?.map { it.size }?.toTypedArray()
     }
 
     private fun dumpSizes(sb: StringBuilder, label: String, sizes: Array<Size>?) {
@@ -561,12 +553,11 @@ class MainActivity : Activity() {
         var jpegReader: ImageReader? = null
         var st: SurfaceTexture? = null
         try {
-            val depthConfigs = c?.get(CameraCharacteristics.DEPTH_AVAILABLE_DEPTH_STREAM_CONFIGURATIONS)
-            val dSize = pickSize(depthSizes(depthConfigs, ImageFormat.DEPTH16), 2_000_000)
+            val jpegMap = c?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val dSize = pickSize(jpegMap?.getOutputSizes(ImageFormat.DEPTH16), 2_000_000)
             if (dSize == null) {
                 sb.append("DEPTH16: NOT_DECLARED\n\n"); return
             }
-            val jpegMap = c?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val jSize = pickSize(jpegMap?.getOutputSizes(ImageFormat.JPEG), 8_000_000)
             reader = ImageReader.newInstance(dSize.width, dSize.height, ImageFormat.DEPTH16, 2)
             val imgWaiter = ImageWaiter()
