@@ -90,7 +90,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     @Published private(set) var videoRotationAngle: CGFloat = 90   // 预览连接实际旋转角
     @Published private(set) var captureRotationAngle: CGFloat = 90 // 拍照连接实际旋转角
     @Published private(set) var previewIsPortrait: Bool = true     // 由真实旋转角推导，供几何使用
-    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationCoordinator: Any?   // iOS 17+ AVCaptureDevice.RotationCoordinator
     private var rotationObservations: [NSKeyValueObservation] = []
     @Published var volumeKeyShutter = false
     @Published var nightStackOverride: Int? = nil   // nil = 跟随场景；1/3/5 = 手动指定降噪帧数
@@ -128,7 +128,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                                                name: UIApplication.didBecomeActiveNotification, object: nil)
     }
 
-    nonisolated @objc private func handleDeviceRotation() {
+    @objc nonisolated private func handleDeviceRotation() {
         Task { @MainActor in self.syncRotation() }
     }
 
@@ -194,7 +194,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
     /// 设备旋转后主动同步（协调器存在时读协调器实时值，否则按界面方向映射）
     func syncRotation() {
-        if #available(iOS 17.0, *), let c = rotationCoordinator {
+        if #available(iOS 17.0, *), let c = rotationCoordinator as? AVCaptureDevice.RotationCoordinator {
             applyPreviewRotation(c.videoRotationAngleForHorizonLevelPreview)
             applyCaptureRotation(c.videoRotationAngleForHorizonLevelCapture)
         } else {

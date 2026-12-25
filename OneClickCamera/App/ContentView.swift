@@ -422,7 +422,7 @@ struct ContentView: View {
                                       aspect: camera.aspectRatio,
                                       isLandscape: isLandscape,
                                       sensorIsPortrait: camera.previewIsPortrait)
-            let shutterOnRight = level.interfaceOrientation != .landscapeLeft
+            let notchOnRight = level.interfaceOrientation == .landscapeLeft
             ZStack {
                 PreviewView(layer: camera.previewLayer, geometry: geom,
                             onWindowAttach: { camera.attachRotationObserver() })
@@ -454,20 +454,13 @@ struct ContentView: View {
                 )
                 .ignoresSafeArea()
 
-                // 渐变只压控件所在边，刘海一侧完全不压暗、不放控件
+                // 渐变只压右侧控件区，便于横握拇指操作
                 if isLandscape {
                     HStack(spacing: 0) {
-                        if shutterOnRight {
-                            Spacer()
-                            LinearGradient(colors: [.clear, .black.opacity(0.6)],
-                                           startPoint: .leading, endPoint: .trailing)
-                                .frame(width: 160)
-                        } else {
-                            LinearGradient(colors: [.black.opacity(0.6), .clear],
-                                           startPoint: .leading, endPoint: .trailing)
-                                .frame(width: 160)
-                            Spacer()
-                        }
+                        Spacer()
+                        LinearGradient(colors: [.clear, .black.opacity(0.62)],
+                                       startPoint: .leading, endPoint: .trailing)
+                            .frame(width: 160)
                     }
                     .allowsHitTesting(false)
                     .ignoresSafeArea()
@@ -554,7 +547,7 @@ struct ContentView: View {
                 }
 
                 if isLandscape {
-                    landscapeControls(shutterOnRight: shutterOnRight)
+                    landscapeControls(notchOnRight: notchOnRight)
                 } else {
                     portraitControls
                 }
@@ -695,15 +688,7 @@ struct ContentView: View {
         .accessibilityLabel("场景列表")
     }
 
-    private var shutterButton: some View {
-        ShutterButton(
-            onTap: { camera.capture(evDelta: evDelta) },
-            onBurstStart: { camera.startBurst(evDelta: evDelta) },
-            onBurstEnd: { camera.stopBurst() }
-        )
-        .frame(width: 84, height: 84)
-        .accessibilityLabel("一键拍照，长按连拍")
-    }
+    private var shutterButton: some View { sizedShutterButton(84) }
 
     // MARK: - 竖屏布局（顶部完全留给取景，控件全部收到底部并避让 home 指示条）
 
@@ -744,46 +729,79 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - 横屏布局（单侧竖列，永远落在拇指侧、与刘海/灵动岛相反）
+    // MARK: - 横屏布局（功能键统一放右侧，醒目易按；刘海在右时上下避让）
 
-    private func landscapeControls(shutterOnRight: Bool) -> some View {
+    private func landscapeControls(notchOnRight: Bool) -> some View {
         GeometryReader { g in
             let topInset = max(g.safeAreaInsets.top, 10)
             let bottomInset = max(g.safeAreaInsets.bottom, 10)
-            let sideInset = max(shutterOnRight ? g.safeAreaInsets.right : g.safeAreaInsets.left, 14)
-            VStack(spacing: 6) {
-                HStack(spacing: 6) {
-                    settingsButton
-                    infoButton
-                    sceneGridButton
+            let sideInset = max(g.safeAreaInsets.right, 14)
+            VStack(spacing: 0) {
+                if notchOnRight {
+                    // 刘海/灵动岛在右边中央：右侧上下两段排布，中段留空
+                    VStack(spacing: 6) {
+                        HStack(spacing: 6) {
+                            settingsButton
+                            infoButton
+                            sceneGridButton
+                        }
+                        VStack(spacing: 6) {
+                            ForEach(LensKey.allCases) { compactLensButton($0, size: 34) }
+                        }
+                    }
+                    Spacer(minLength: 56)
+                    VStack(spacing: 6) {
+                        sizedShutterButton(76)
+                        landscapeToolRow
+                        thumbnailButton
+                    }
+                } else {
+                    VStack(spacing: 6) {
+                        HStack(spacing: 6) {
+                            settingsButton
+                            infoButton
+                            sceneGridButton
+                        }
+                        Spacer(minLength: 4)
+                        VStack(spacing: 6) {
+                            ForEach(LensKey.allCases) { compactLensButton($0, size: 40) }
+                        }
+                        Spacer(minLength: 4)
+                        sizedShutterButton(84)
+                        Spacer(minLength: 4)
+                        landscapeToolRow
+                        Spacer(minLength: 4)
+                        thumbnailButton
+                    }
                 }
-                Spacer(minLength: 4)
-                VStack(spacing: 6) {
-                    ForEach(LensKey.allCases) { compactLensButton($0) }
-                }
-                Spacer(minLength: 4)
-                shutterButton
-                Spacer(minLength: 4)
-                landscapeToolRow
-                Spacer(minLength: 4)
-                thumbnailButton
             }
             .padding(.top, topInset)
             .padding(.bottom, bottomInset)
-            .padding(shutterOnRight ? .trailing : .leading, sideInset)
-            .frame(maxWidth: .infinity, maxHeight: .infinity,
-                   alignment: shutterOnRight ? .trailing : .leading)
+            .padding(.trailing, sideInset)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
         }
     }
 
-    private func compactLensButton(_ key: LensKey) -> some View {
-        Button { selectLens(key) } label: {
+    private func sizedShutterButton(_ size: CGFloat) -> some View {
+        ShutterButton(
+            onTap: { camera.capture(evDelta: evDelta) },
+            onBurstStart: { camera.startBurst(evDelta: evDelta) },
+            onBurstEnd: { camera.stopBurst() }
+        )
+        .frame(width: size, height: size)
+        .accessibilityLabel("一键拍照，长按连拍")
+    }
+
+    private func compactLensButton(_ key: LensKey, size: CGFloat) -> some View {
+        let active = camera.activeLens == key
+        return Button { selectLens(key) } label: {
             Text(shortLensLabel(key))
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(camera.activeLens == key ? .yellow : .white)
-                .frame(width: 38, height: 38)
-                .background(camera.activeLens == key ? .black.opacity(0.6) : .black.opacity(0.32),
-                            in: Circle())
+                .foregroundStyle(active ? .yellow : .white)
+                .frame(width: size, height: size)
+                .background(active ? Color.black.opacity(0.68) : Color.black.opacity(0.48), in: Circle())
+                .overlay(Circle().stroke(active ? Color.yellow.opacity(0.85) : Color.white.opacity(0.2),
+                                         lineWidth: active ? 1.4 : 0.8))
         }
         .accessibilityLabel(key.label)
     }
