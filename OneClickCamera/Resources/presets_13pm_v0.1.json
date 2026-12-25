@@ -1,7 +1,7 @@
 {
   "schema_version": "1.2",
   "name": "iPhone 13 Pro Max 高频场景预设库",
-  "status": "v0.2_reviewed_all_modes",
+  "status": "v0.3_native_handfeel_and_telephoto_lowlight",
   "generated": "2026-12-25",
   "device_profile": {
     "model": "iPhone 13 Pro Max",
@@ -206,6 +206,26 @@
         "enhanced_stability": true,
         "note": "4K/60 约 400MB/分钟且易发热，分段录制；HDR 视频仅在 Apple 设备内观看时开启"
       }
+    },
+    {
+      "id": "distant_low_light_telephoto",
+      "name": "远处暗光 / 长焦静物",
+      "priority": 10,
+      "lock_strategy": "hybrid",
+      "quality_prioritization": "quality",
+      "lens": "telephoto",
+      "locked": ["focus"],
+      "auto": ["iso", "shutter", "wb"],
+      "iso": {"mode": "auto", "min_value": 100, "max_value": 6400},
+      "shutter": {"mode": "auto", "min_seconds": 0.004, "max_seconds": 0.125},
+      "wb_kelvin": {"mode": "auto", "note": "远处混合光源锁 K 易偏色，保持 AWB"},
+      "focus": "点按主体对焦并长按锁定 AE/AF，勿对大片暗背景或玻璃反光",
+      "format": "HEIF（暗光不用 ProRAW，避免丢失多帧降噪）",
+      "ev_bias": 0.5,
+      "night_stack_frames": 3,
+      "support_required": "静止主体：双手握持、倚靠固定物、屏息；手持安全快门约 1/100s，3 帧平均降噪",
+      "warning": "3x 长焦 f/2.8 比 1x 主摄少 1.8 档进光；能走近两步就用 1x 拍，不要数码变焦硬拉到 6x 以上。主体在动请改用「运动抓拍」且勿叠帧。",
+      "tuning": "主体偏暗可加 EV 到 +0.8；仍不足先走近或倚靠固定物，不靠堆 ISO 硬救。"
     }
   ],
   "calibration": {

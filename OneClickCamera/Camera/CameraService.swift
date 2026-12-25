@@ -22,6 +22,31 @@ struct CaptureRecord: Codable {
     let fallbackReason: String
     var userRating: Int?
     var deleted: Bool?
+    let zoomFactor: Float
+}
+
+// MARK: - 画幅
+
+enum PhotoAspect: String, CaseIterable, Identifiable {
+    case fourThree = "4:3"
+    case square = "1:1"
+    case sixteenNine = "16:9"
+    var id: String { rawValue }
+    var ratio: CGFloat {
+        switch self {
+        case .fourThree: return 4.0 / 3.0
+        case .square: return 1.0
+        case .sixteenNine: return 16.0 / 9.0
+        }
+    }
+}
+
+// MARK: - 对焦/曝光锁定状态
+
+enum FocusLockState: String {
+    case auto = "自动"
+    case focused = "点按对焦"
+    case locked = "曝光/自动锁定"
 }
 
 // MARK: - 相机服务
@@ -35,6 +60,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         let record: CaptureRecord
         let totalFrames: Int
         var images: [UIImage] = []
+        var flashMode: AVCaptureDevice.FlashMode = .off
     }
     private var pendingSettings: [Int64: PendingShot] = [:]
 
@@ -47,6 +73,28 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     @Published private(set) var lastWarnings: [String] = []
     @Published private(set) var lastApplied: AppliedExposure?
     @Published private(set) var lastCapturedRecord: CaptureRecord?
+    @Published private(set) var lastCapturedImage: UIImage?
+
+    // 原生相机手感状态
+    @Published private(set) var displayZoom: CGFloat = 1.0     // 等效倍率：0.5 / 1 / 3 起
+    @Published private(set) var focusLockState: FocusLockState = .auto
+    @Published private(set) var focusIndicator: CGPoint?        // 取景层归一化坐标 (0..1)
+    @Published private(set) var countdown: Int?
+    @Published private(set) var isBursting = false
+    @Published var flashMode: AVCaptureDevice.FlashMode = .off
+    @Published var timerSeconds = 0                             // 0 / 3 / 10
+    @Published var aspectRatio: PhotoAspect = .fourThree
+    @Published var volumeKeyShutter = false
+    @Published var nightStackOverride: Int? = nil   // nil = 跟随场景；1/3/5 = 手动指定降噪帧数
+
+    private var hasManualFocusPoint = false
+    private var lastEVDelta: Double = 0
+    private var volumeObservation: NSKeyValueObservation?
+    private var lastVolume: Float = 0
+    private var lastVolumeShutterTime: Date = .distantPast
+    private var burstRemaining = 0
+    private var timerWorkItem: DispatchWorkItem?
+    private var focusIndicatorResetWorkItem: DispatchWorkItem?
 
     struct AppliedExposure {
         let iso: Double
@@ -78,6 +126,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             previewLayer.session = session
             previewLayer.videoGravity = .resizeAspectFill
             await startRunning()
+            setupVolumeKeyShutter()
             statusText = "就绪"
         } catch {
             statusText = "相机初始化失败：\(error.localizedDescription)"
@@ -102,6 +151,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         session.addInput(input)
         videoInput = input
         activeLens = .wide
+        displayZoom = 1.0
 
         guard session.canAddOutput(photoOutput) else {
             session.commitConfiguration()
@@ -110,7 +160,6 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         }
         session.addOutput(photoOutput)
 
-        // 必须在 startRunning() 之前设置；ProRAW 支持要在输出已连到有视频输入的 session 后查询。
         photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
         photoOutput.maxPhotoQualityPrioritization = .quality
 
@@ -136,7 +185,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
     // MARK: 镜头切换（只用实体镜头）
 
-    func switchLens(_ key: LensKey) -> Bool {
+    func switchLens(_ key: LensKey, targetZoom: CGFloat = 1.0) -> Bool {
         guard let device = AVCaptureDevice.default(key.avDeviceType, for: .video, position: .back) else {
             statusText = "\(key.label) 不可用"
             return false
@@ -150,7 +199,6 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         do {
             let input = try AVCaptureDeviceInput(device: device)
             guard session.canAddInput(input) else {
-                // 恢复原输入
                 if let old = videoInput { session.addInput(old) }
                 statusText = "\(key.label) 无法接入会话"
                 return false
@@ -158,12 +206,190 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             session.addInput(input)
             videoInput = input
             activeLens = key
+            setZoomInternal(targetZoom, device: device)
             return true
         } catch {
             if let old = videoInput { session.addInput(old) }
             statusText = "\(key.label) 切换失败：\(error.localizedDescription)"
             return false
         }
+    }
+
+    // MARK: 连续变焦（同镜头 videoZoomFactor + 跨档切实体镜头）
+
+    /// 每颗实体镜头内部允许的变焦区间（相对该镜头，避免无限数码变焦）
+    private func internalZoomLimit(for key: LensKey, device: AVCaptureDevice) -> CGFloat {
+        let hwMax = CGFloat(device.maxAvailableVideoZoomFactor)
+        let hwMin = CGFloat(device.minAvailableVideoZoomFactor)
+        let softMax: CGFloat
+        switch key {
+        case .ultrawide: softMax = 2.0   // 0.5x -> 1.0x 等效
+        case .wide:      softMax = 2.0   // 1x -> 2x 等效
+        case .telephoto: softMax = 2.0   // 3x -> 6x 等效（硬上限）
+        }
+        return min(max(softMax, hwMin), hwMax)
+    }
+
+    private func setZoomInternal(_ factor: CGFloat, device: AVCaptureDevice) {
+        let lo = CGFloat(device.minAvailableVideoZoomFactor)
+        let hi = internalZoomLimit(for: activeLens, device: device)
+        let clamped = min(max(factor, lo), max(lo, hi))
+        do {
+            try device.lockForConfiguration()
+            device.videoZoomFactor = clamped
+            device.unlockForConfiguration()
+        } catch {
+            statusText = "变焦设置失败：\(error.localizedDescription)"
+        }
+        zoomFactorDidChange(clamped, device: device)
+    }
+
+    private func zoomFactorDidChange(_ rawFactor: CGFloat, device: AVCaptureDevice) {
+        let base: CGFloat
+        switch activeLens {
+        case .ultrawide: base = 0.5
+        case .wide:      base = 1.0
+        case .telephoto: base = 3.0
+        }
+        displayZoom = base * rawFactor
+    }
+
+    /// 按"等效倍率"设置变焦；跨档时才拆装实体镜头，同镜头内只改 videoZoomFactor。
+    func setDisplayZoom(_ target: CGFloat) {
+        guard let device = videoInput?.device else { return }
+        let t = min(max(target, 0.5), 6.0)
+
+        let wantedLens: LensKey
+        let raw: CGFloat
+        if t < 0.95 {
+            wantedLens = .ultrawide
+            raw = min(max(t / 0.5, 1.0), 2.0)
+        } else if t < 2.2 {
+            wantedLens = .wide
+            raw = min(max(t, 1.0), 2.0)
+        } else {
+            wantedLens = .telephoto
+            raw = min(max(t / 3.0, 1.0), 2.0)
+        }
+
+        if wantedLens != activeLens {
+            if switchLens(wantedLens, targetZoom: raw), let p = activePreset {
+                // 手动变焦后沿用当前场景参数，但不再被预设默认镜头拉回
+                applyPreset(p, evDelta: lastEVDelta, respectPresetLens: false)
+                statusText = String(format: "%.1fx（%@）", displayZoom, activeLens.label)
+            }
+        } else {
+            setZoomInternal(raw, device: device)
+        }
+    }
+
+    /// 双击快速切换：0.5x ↔ 1x（与原生相机一致）；当前在 1x 以上则回到 1x。
+    func quickToggleZoom() {
+        if displayZoom < 0.95 {
+            setDisplayZoom(1.0)
+        } else {
+            setDisplayZoom(0.5)
+        }
+    }
+
+    // MARK: 点按对焦 / 长按锁定 AE-AF
+
+    /// devicePoint 由 AVCaptureVideoPreviewLayer.captureDevicePointConverted(fromLayerPoint:) 转换得到；
+    /// indicatorAt 为预览层归一化坐标 (0..1)，用于画黄色对焦框。
+    func focus(at devicePoint: CGPoint, indicatorAt: CGPoint? = nil, evDelta: Double) {
+        guard let device = videoInput?.device else { return }
+        let p = CGPoint(x: min(max(devicePoint.x, 0.0), 1.0), y: min(max(devicePoint.y, 0.0), 1.0))
+        do {
+            try device.lockForConfiguration()
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = p
+                if device.isFocusModeSupported(.autoFocus) { device.focusMode = .autoFocus }
+            }
+            if device.isExposurePointOfInterestSupported {
+                device.exposurePointOfInterest = p
+                if device.isExposureModeSupported(.continuousAutoExposure) {
+                    device.exposureMode = .continuousAutoExposure
+                }
+            }
+            device.unlockForConfiguration()
+        } catch {
+            statusText = "对焦失败：\(error.localizedDescription)"
+        }
+        hasManualFocusPoint = true
+        focusLockState = .focused
+        showFocusIndicator(indicatorAt ?? p)
+        if let preset = activePreset {
+            setLiveEV(evDelta, preset: preset)
+        }
+    }
+
+    /// 长按锁定曝光与对焦；松手后保持，直到点按屏幕或切换场景。
+    func lockExposureAndFocus(at devicePoint: CGPoint?, indicatorAt: CGPoint? = nil) {
+        guard let device = videoInput?.device else { return }
+        do {
+            try device.lockForConfiguration()
+            if let point = devicePoint {
+                let p = CGPoint(x: min(max(point.x, 0), 1), y: min(max(point.y, 0), 1))
+                if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = p }
+                if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = p }
+                hasManualFocusPoint = true
+            }
+            if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
+            if device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
+            if device.isWhiteBalanceModeSupported(.locked) { device.whiteBalanceMode = .locked }
+            device.unlockForConfiguration()
+        } catch {
+            statusText = "锁定曝光失败：\(error.localizedDescription)"
+        }
+        if indicatorAt != nil || devicePoint != nil {
+            showFocusIndicator(indicatorAt ?? devicePoint!)
+        }
+        focusLockState = .locked
+        statusText = "曝光/自动锁定（点按画面解除）"
+    }
+
+    func unlockExposureAndFocus(evDelta: Double) {
+        guard let device = videoInput?.device else { return }
+        do {
+            try device.lockForConfiguration()
+            if device.isFocusModeSupported(.continuousAutoFocus) { device.focusMode = .continuousAutoFocus }
+            if device.isExposureModeSupported(.continuousAutoExposure) { device.exposureMode = .continuousAutoExposure }
+            if let p = activePreset, p.wbKelvin.mode == "manual", let k = p.wbKelvin.value,
+               device.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+                applyWhiteBalance(kelvin: Float(k), device: device)
+            } else if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                device.whiteBalanceMode = .continuousAutoWhiteBalance
+            }
+            device.unlockForConfiguration()
+        } catch {}
+        hasManualFocusPoint = false
+        focusLockState = .auto
+        focusIndicator = nil
+        if let p = activePreset { setLiveEV(evDelta, preset: p) }
+    }
+
+    private func showFocusIndicator(_ point: CGPoint) {
+        focusIndicator = point
+        focusIndicatorResetWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor in self?.focusIndicator = nil }
+        }
+        focusIndicatorResetWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: item)
+    }
+
+    /// 取景页 EV 快速微调：只改曝光补偿，不重设 exposureMode，避免打断 AE 收敛。
+    func setLiveEV(_ delta: Double, preset: Preset) {
+        lastEVDelta = delta
+        guard let device = videoInput?.device else { return }
+        let bias = Float(preset.evBias + delta)
+        do {
+            try device.lockForConfiguration()
+            if !setExposureBiasIfSupported(bias, device: device) {
+                lastWarnings = ["当前镜头不支持曝光补偿"]
+            }
+            device.unlockForConfiguration()
+        } catch {}
     }
 
     // MARK: 能力读取
@@ -189,15 +415,21 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
     // MARK: 应用预设
 
-    /// - Returns: 降级/提示信息（空数组表示完全按预设生效）
     @discardableResult
     func applyPreset(_ preset: Preset, evDelta: Double = 0.0, respectPresetLens: Bool = true) -> [String] {
         activePreset = preset
+        lastEVDelta = evDelta
         var warnings: [String] = []
 
         let wantedLens = respectPresetLens ? preset.defaultLens : activeLens
+        if respectPresetLens {
+            // 切换场景时恢复该镜头原生 1x 焦段；手动变焦则不覆盖
+            displayZoom = wantedLens == .ultrawide ? 0.5 : (wantedLens == .telephoto ? 3.0 : 1.0)
+            hasManualFocusPoint = false
+            focusLockState = .auto
+        }
         if activeLens != wantedLens {
-            if !switchLens(wantedLens) {
+            if !switchLens(wantedLens, targetZoom: 1.0) {
                 warnings.append("\(wantedLens.label) 不可用，已沿用 \(activeLens.label)")
             }
         }
@@ -212,12 +444,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             try device.lockForConfiguration()
             defer { device.unlockForConfiguration() }
 
-            // 先设曝光模式与目标 EV 补偿；再设白平衡与对焦。
             let bias = Float(preset.evBias + evDelta)
             if preset.usesCustomExposure {
-                // AVFoundation 硬约束：setExposureModeCustom 会同时锁 ISO 与快门，
-                // 无法「只锁快门、ISO 自动」。做法：先用自动测光 + EV 补偿采样当前 ISO，
-                // 再以该 ISO + 预设快门锁定本帧曝光；每次拍摄重新采样，实现近似快门优先。
                 if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
                 }
@@ -242,8 +470,6 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 )
                 warnings.append("曝光：自动测光采样 ISO \(Int(targetISO)) + 锁快门 \(preset.shutter.label ?? String(format: "1/%.0fs", 1/targetShutter))")
             } else {
-                // hybrid / auto：交还系统连续自动测光，靠 EV 补偿体现场景风格。
-                // 保留 .balanced 才能使用深度融合与夜景多帧；不要锁 ISO/快门。
                 if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
                 } else {
@@ -264,7 +490,6 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 }
             }
 
-            // 白平衡：K → RGB gains → clamp [1, maxWhiteBalanceGain] → 按最小通道归一化
             if preset.wbKelvin.mode == "manual",
                let kelvin = preset.wbKelvin.value,
                device.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
@@ -273,10 +498,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 device.whiteBalanceMode = .continuousAutoWhiteBalance
             }
 
-            // 对焦：尽量用连续 AF；静态场景可锁焦到画面中心
             if device.isFocusPointOfInterestSupported,
                device.isFocusModeSupported(.continuousAutoFocus) {
-                device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+                if !hasManualFocusPoint { device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
                 device.focusMode = .continuousAutoFocus
             } else if device.isFocusModeSupported(.continuousAutoFocus) {
                 device.focusMode = .continuousAutoFocus
@@ -306,7 +530,6 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         g.greenGain = min(max(g.greenGain, 1.0), maxGain)
         g.blueGain = min(max(g.blueGain, 1.0), maxGain)
         let m = min(g.redGain, g.greenGain, g.blueGain)
-        // 按最小通道归一化以免改变整体亮度；归一化后再限幅一次，保证不越界抛异常。
         g.redGain = min(max(g.redGain / m, 1.0), maxGain)
         g.greenGain = min(max(g.greenGain / m, 1.0), maxGain)
         g.blueGain = min(max(g.blueGain / m, 1.0), maxGain)
@@ -317,7 +540,6 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         min(max(x, lo), hi)
     }
 
-    /// AVCaptureDevice 没有 isExposureTargetBiasSupported；以支持区间判断能力并限幅。
     private func setExposureBiasIfSupported(_ bias: Float, device: AVCaptureDevice) -> Bool {
         let lo = device.minExposureTargetBias
         let hi = device.maxExposureTargetBias
@@ -345,8 +567,6 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
     // MARK: 拍摄
 
-    /// 拍照前只更新 EV 补偿；不重复切换 exposureMode / 白平衡，避免 AE 未收敛就出片导致欠曝。
-    /// 仅真手动快门场景需要每拍重新采样 ISO。
     private func prepareCaptureExposure(_ preset: Preset, evDelta: Double) {
         guard let device = videoInput?.device, let caps = capabilities() else {
             lastWarnings = ["相机未就绪"]
@@ -393,18 +613,86 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         }
     }
 
+    /// 统一入口：处理定时与长按连拍
     func capture(evDelta: Double) {
-        guard let preset = activePreset else {
-            statusText = "请先选择一个场景预设"
+        if countdown != nil { cancelTimer(); return }
+        if timerSeconds > 0 {
+            startTimer(seconds: timerSeconds, evDelta: evDelta)
             return
         }
-        // 不再调用完整 applyPreset，避免重设 exposureMode 打断自动测光收敛。
+        captureOnce(evDelta: evDelta)
+    }
+
+    func startBurst(evDelta: Double) {
+        guard countdown == nil else { return }
+        isBursting = true
+        burstRemaining = 9  // 长按最多再补 9 张
+        captureOnce(evDelta: evDelta, burst: true)
+    }
+
+    func stopBurst() {
+        isBursting = false
+        burstRemaining = 0
+    }
+
+    private func startTimer(seconds: Int, evDelta: Double) {
+        cancelTimer()
+        countdown = seconds
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if self.countdown == 1 {
+                    self.countdown = nil
+                    self.timerWorkItem = nil
+                    self.captureOnce(evDelta: evDelta)
+                } else if let c = self.countdown {
+                    self.countdown = c - 1
+                    self.scheduleNextTimerTick(evDelta: evDelta)
+                }
+            }
+        }
+        timerWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: item)
+    }
+
+    private func scheduleNextTimerTick(evDelta: Double) {
+        let item = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if self.countdown == 1 {
+                    self.countdown = nil
+                    self.timerWorkItem = nil
+                    self.captureOnce(evDelta: evDelta)
+                } else if let c = self.countdown {
+                    self.countdown = c - 1
+                    self.scheduleNextTimerTick(evDelta: evDelta)
+                }
+            }
+        }
+        timerWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: item)
+    }
+
+    func cancelTimer() {
+        timerWorkItem?.cancel()
+        timerWorkItem = nil
+        countdown = nil
+        statusText = "已取消定时"
+    }
+
+    private func captureOnce(evDelta: Double, burst: Bool = false) {
+        guard let preset = activePreset else {
+            statusText = "请先选择一个场景预设"
+            stopBurst()
+            return
+        }
         prepareCaptureExposure(preset, evDelta: evDelta)
 
-        let frames = preset.usesSpeedQuality || preset.wantsProRAW
+        // 连拍用原始单帧，不做 App 内多帧叠加，避免拖影与等待
+        let frames = burst || preset.usesSpeedQuality || preset.wantsProRAW
             ? 1
-            : max(1, min(5, preset.nightStackFrames ?? 1))
-        let useProRAW = frames == 1 && preset.wantsProRAW
+            : max(1, min(5, nightStackOverride ?? preset.nightStackFrames ?? 1))
+        let useProRAW = frames == 1 && preset.wantsProRAW && aspectRatio == .fourThree
         let settings: AVCapturePhotoSettings
         if useProRAW,
            photoOutput.isAppleProRAWEnabled,
@@ -418,7 +706,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         } else {
             settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
         }
-        settings.flashMode = .off
+        let flash: AVCaptureDevice.FlashMode = frames > 1 || burst ? .off : flashMode
+        settings.flashMode = flash
         settings.photoQualityPrioritization = preset.usesSpeedQuality ? .speed : .quality
 
         let record = CaptureRecord(
@@ -435,14 +724,15 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             userEVDelta: evDelta,
             qualityPrioritization: preset.usesSpeedQuality ? "speed" : "quality",
             proRAW: settings.rawPhotoPixelFormatType != 0 && preset.wantsProRAW,
-            fallbackReason: lastWarnings.joined(separator: " | ")
+            fallbackReason: lastWarnings.joined(separator: " | "),
+            zoomFactor: Float(displayZoom)
         )
-        pendingSettings[settings.uniqueID] = PendingShot(record: record, totalFrames: frames)
-        statusText = frames > 1 ? "连拍降噪 1/\(frames)…" : "拍摄中…"
+        pendingSettings[settings.uniqueID] = PendingShot(record: record, totalFrames: frames, flashMode: flash)
+        statusText = frames > 1 ? "连拍降噪 1/\(frames)…" : (burst ? "连拍中…" : "拍摄中…")
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
-    /// 递推等权平均：alpha = 1/(i+1)，避免后帧权重偏高或透明底压黑。
+    /// 递推等权平均：alpha = 1/(i+1)
     private static func averageImageData(_ images: [UIImage]) -> Data? {
         guard let first = images.first else { return nil }
         let size = first.size
@@ -459,6 +749,31 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         return merged.jpegData(compressionQuality: 0.95)
     }
 
+    /// 按画幅中心裁剪（4:3 不处理）
+    private func applyAspect(_ data: Data, isRaw: Bool) -> Data {
+        guard aspectRatio != .fourThree, !isRaw,
+              let image = UIImage(data: data) else { return data }
+        let w = image.size.width
+        let h = image.size.height
+        let target = aspectRatio.ratio
+        let cropW: CGFloat
+        let cropH: CGFloat
+        if w / h > target {
+            cropH = h
+            cropW = h * target
+        } else {
+            cropW = w
+            cropH = w / target
+        }
+        let rect = CGRect(x: (w - cropW) / 2, y: (h - cropH) / 2, width: cropW, height: cropH)
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = true
+        let rendered = UIGraphicsImageRenderer(size: rect.size, format: format).image { _ in
+            image.draw(at: CGPoint(x: -rect.origin.x, y: -rect.origin.y))
+        }
+        return rendered.jpegData(compressionQuality: 0.96) ?? data
+    }
+
     // MARK: AVCapturePhotoCaptureDelegate
 
     nonisolated func photoOutput(_ output: AVCapturePhotoOutput,
@@ -470,25 +785,26 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             if let error = error {
                 self.pendingSettings.removeValue(forKey: requestID)
                 self.statusText = "拍摄失败：\(error.localizedDescription)"
+                self.stopBurst()
                 return
             }
             guard let data = photo.fileDataRepresentation(),
                   let image = UIImage(data: data) else {
                 self.pendingSettings.removeValue(forKey: requestID)
                 self.statusText = "照片数据为空"
+                self.stopBurst()
                 return
             }
             let isProxy = photo.isRawPhoto
             pending.images.append(image)
 
             if pending.images.count < pending.totalFrames {
-                self.pendingSettings[requestID] = pending
+                self.pendingSettings.removeValue(forKey: requestID)
                 let step = pending.images.count + 1
                 self.statusText = "连拍降噪 \(step)/\(pending.totalFrames)…"
                 let next = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.hevc])
                 next.flashMode = .off
                 next.photoQualityPrioritization = .quality
-                self.pendingSettings.removeValue(forKey: requestID)
                 self.pendingSettings[next.uniqueID] = pending
                 self.photoOutput.capturePhoto(with: next, delegate: self)
                 return
@@ -498,20 +814,32 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             let finalData = pending.images.count > 1
                 ? (Self.averageImageData(pending.images) ?? data)
                 : data
-            self.saveToPhotos(data: finalData) { [weak self] success in
+            let outData = self.applyAspect(finalData, isRaw: isProxy)
+            self.saveToPhotos(data: outData) { [weak self] success in
                 Task { @MainActor in
                     guard let self = self else { return }
                     if success {
                         if pending.images.count > 1 {
                             self.statusText = "已保存（\(pending.images.count) 帧平均降噪）"
+                        } else if isProxy {
+                            self.statusText = "已保存 ProRAW"
                         } else {
-                            self.statusText = isProxy ? "已保存 ProRAW" : "已保存到相册"
+                            self.statusText = "已保存到相册"
                         }
                         var rec = pending.record
                         rec.proRAW = isProxy
                         self.lastCapturedRecord = rec
+                        self.lastCapturedImage = pending.images.last
                     } else {
                         self.statusText = "写入相册失败，请检查「添加到照片」权限"
+                    }
+                    if self.isBursting {
+                        if self.burstRemaining > 0 {
+                            self.burstRemaining -= 1
+                            self.captureOnce(evDelta: rec.userEVDelta, burst: true)
+                        } else {
+                            self.stopBurst()
+                        }
                     }
                 }
             }
@@ -531,5 +859,34 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 completion(ok)
             }
         }
+    }
+
+    // MARK: 音量键快门（KVO 监听系统输出音量变化；静音/耳机下可能不触发）
+
+    private func setupVolumeKeyShutter() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.ambient, options: [])
+        try? session.setActive(true)
+        lastVolume = session.outputVolume
+        volumeObservation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, change in
+            guard let new = change.newValue else { return }
+            Task { @MainActor in
+                guard let self = self, self.volumeKeyShutter else { return }
+                if abs(new - self.lastVolume) > 0.005 {
+                    self.lastVolume = new
+                    let now = Date()
+                    if now.timeIntervalSince(self.lastVolumeShutterTime) > 0.35 {
+                        self.lastVolumeShutterTime = now
+                        self.capture(evDelta: self.lastEVDelta)
+                    }
+                }
+            }
+        }
+    }
+
+    deinit {
+        volumeObservation?.invalidate()
+        timerWorkItem?.cancel()
+        focusIndicatorResetWorkItem?.cancel()
     }
 }

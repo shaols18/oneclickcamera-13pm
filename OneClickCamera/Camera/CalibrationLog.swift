@@ -6,7 +6,8 @@ final class CalibrationLog {
     static let shared = CalibrationLog()
 
     private let fileName = "calibration_13pm.csv"
-    private let header = "timestamp,preset_id,preset_name,device_model,ios_version,lens,actual_iso,actual_shutter_s,actual_wb_kelvin,ev_bias,user_ev_delta,quality,proraw,fallback_reason,user_rating,deleted\n"
+    /// zoom_factor 追加在末列，兼容上一版已生成的 16 列 CSV。
+    private let header = "timestamp,preset_id,preset_name,device_model,ios_version,lens,actual_iso,actual_shutter_s,actual_wb_kelvin,ev_bias,user_ev_delta,quality,proraw,fallback_reason,user_rating,deleted,zoom_factor\n"
 
     private var fileURL: URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -27,7 +28,8 @@ final class CalibrationLog {
             r.qualityPrioritization,
             r.proRAW ? "1" : "0",
             r.fallbackReason,
-            "", ""
+            "", "",
+            String(format: "%.2f", r.zoomFactor)
         ].map(Self.escape).joined(separator: ",") + "\n"
         guard let data = line.data(using: .utf8) else { return }
         if let handle = try? FileHandle(forWritingTo: fileURL) {
