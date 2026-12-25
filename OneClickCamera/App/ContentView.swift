@@ -3,52 +3,118 @@ import UIKit
 import AVFoundation
 import CoreMotion
 
-// MARK: - 预览层容器
+// MARK: - 预览层容器（v0.9：中心基准坐标 + 转场反向抵消）
+
+/// 裁剪到屏幕边界的外壳，防止转场时放大的对角容器露出屏幕外
+final class PreviewClippingView: UIView {
+    let spinView: CameraPreviewContainer
+
+    init(previewLayer: AVCaptureVideoPreviewLayer) {
+        self.spinView = CameraPreviewContainer(previewLayer: previewLayer)
+        super.init(frame: .zero)
+        backgroundColor = .black
+        clipsToBounds = true
+        addSubview(spinView)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let s = bounds.size
+        spinView.center = CGPoint(x: s.width / 2, y: s.height / 2)
+        if !RotationBridge.shared.isTransitioning {
+            spinView.setScreenSize(s)
+        }
+    }
+}
 
 final class CameraPreviewContainer: UIView {
     private let previewLayer: AVCaptureVideoPreviewLayer
-    private var targetRect: CGRect = .zero
+    private var targetSize: CGSize = .zero
     private var didInitialLayout = false
+    private var normalSize: CGSize = .zero
+    var normalScreenSize: CGSize { normalSize }
     var onWindowAttach: (() -> Void)?
 
     init(previewLayer: AVCaptureVideoPreviewLayer) {
         self.previewLayer = previewLayer
         super.init(frame: .zero)
         backgroundColor = .black
-        clipsToBounds = true
         previewLayer.videoGravity = .resizeAspectFill
         layer.addSublayer(previewLayer)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func update(rect: CGRect) {
-        guard targetRect != rect else { return }
-        targetRect = rect
-        setNeedsLayout()
+    /// bounds 以中心为原点，center 固定，frame 自动等于中心对齐的 size×size，1:1 不缩放
+    private func applyCenterBasedSize(_ size: CGSize) {
+        let s = CGSize(width: max(size.width, 1), height: max(size.height, 1))
+        let r = CGRect(x: -s.width / 2, y: -s.height / 2, width: s.width, height: s.height)
+        guard bounds != r else { return }
+        bounds = r
+    }
+
+    func setScreenSize(_ size: CGSize) {
+        normalSize = size
+        applyCenterBasedSize(size)
+        updateLayerFrame()
+    }
+
+    func update(size: CGSize) {
+        guard targetSize != size else { return }
+        targetSize = size
+        updateLayerFrame()
+    }
+
+    private func updateLayerFrame() {
+        let s = targetSize.isEmpty ? bounds.size : targetSize
+        // 与 CameraGeometry.previewLayerRect 同尺寸，但在中心基准坐标下居中
+        let f = CGRect(x: -s.width / 2, y: -s.height / 2, width: s.width, height: s.height)
+        guard previewLayer.frame != f else { return }
+        if !didInitialLayout {
+            didInitialLayout = true
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            previewLayer.frame = f
+            CATransaction.commit()
+        } else {
+            previewLayer.frame = f
+        }
+    }
+
+    /// 转场开始：把容器扩到屏幕对角线（旋转任意角度都能盖满屏幕，不露黑角），
+    /// previewLayer 自身 frame 保持不变，因此可见取景内容在起始瞬间完全不变。
+    func beginCounterRotation() {
+        let s = normalSize.isEmpty ? bounds.size : normalSize
+        let d = hypot(s.width, s.height)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyCenterBasedSize(CGSize(width: d, height: d))
+        CATransaction.commit()
+    }
+
+    /// 逐帧反向旋转：由 CADisplayLink 驱动，必须禁隐式动画，避免叠加 0.25s 插值
+    func applyCounterRotation(angle: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        transform = CGAffineTransform(rotationAngle: angle)
+        CATransaction.commit()
+    }
+
+    /// 转场落定：transform 归零 + 尺寸回到实际屏幕，与连接角切换在同一帧完成
+    func finishCounterRotation() {
+        if let s = superview?.bounds.size, s.width > 1, s.height > 1 { normalSize = s }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        transform = .identity
+        applyCenterBasedSize(normalSize)
+        CATransaction.commit()
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        // 旋转协调器需要 layer 已在视图层级中，才能按实际位置计算预览角
         if window != nil { onWindowAttach?() }
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let r = targetRect.isEmpty ? bounds : targetRect
-        guard previewLayer.frame != r else { return }
-        if !didInitialLayout {
-            // 仅在首帧落位时禁动画，避免从 .zero 缩放进场
-            didInitialLayout = true
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            previewLayer.frame = r
-            CATransaction.commit()
-        } else {
-            // 旋转时与 videoRotationAngle 的隐式动画同曲线落定，避免 frame 硬跳
-            previewLayer.frame = r
-        }
     }
 }
 
@@ -57,16 +123,19 @@ struct PreviewView: UIViewRepresentable {
     let geometry: CameraGeometry
     var onWindowAttach: (() -> Void)?
 
-    func makeUIView(context: Context) -> CameraPreviewContainer {
-        let v = CameraPreviewContainer(previewLayer: layer)
-        v.onWindowAttach = onWindowAttach
-        v.update(rect: geometry.previewLayerRect)
+    func makeUIView(context: Context) -> PreviewClippingView {
+        let v = PreviewClippingView(previewLayer: layer)
+        v.spinView.onWindowAttach = onWindowAttach
+        v.spinView.update(size: geometry.previewLayerRect.size)
+        RotationBridge.shared.previewContainer = v.spinView
+        RotationBridge.shared.start()
         return v
     }
 
-    func updateUIView(_ uiView: CameraPreviewContainer, context: Context) {
-        uiView.onWindowAttach = onWindowAttach
-        uiView.update(rect: geometry.previewLayerRect)
+    func updateUIView(_ uiView: PreviewClippingView, context: Context) {
+        uiView.spinView.onWindowAttach = onWindowAttach
+        uiView.spinView.update(size: geometry.previewLayerRect.size)
+        RotationBridge.shared.previewContainer = uiView.spinView
     }
 }
 
@@ -113,10 +182,14 @@ final class GestureHost: UIView {
         let w = max(bounds.width, 1)
         let h = max(bounds.height, 1)
         let norm = CGPoint(x: loc.x / w, y: loc.y / h)
-        // captureDevicePointConverted 需要 previewLayer 自身坐标系的点，
-        // 而定位手势坐标来自全屏宿主键；previewLayer.frame 可能超出屏幕。
-        let origin = previewLayer?.frame.origin ?? .zero
-        let layerPoint = CGPoint(x: loc.x - origin.x, y: loc.y - origin.y)
+        // captureDevicePointConverted 需要 previewLayer 自身 bounds 坐标；
+        // 直接用 CALayer.convert 从全屏手势宿主换算，兼容中心基准坐标系与转场容器变换。
+        let layerPoint: CGPoint
+        if let pl = previewLayer, let gl = gesture.view?.layer {
+            layerPoint = pl.convert(loc, from: gl)
+        } else {
+            layerPoint = loc
+        }
         let device = previewLayer?.captureDevicePointConverted(fromLayerPoint: layerPoint) ?? norm
         return (norm, device)
     }
@@ -402,6 +475,7 @@ struct ContentView: View {
     @Binding var deepLinkPresetID: String?
     @StateObject private var camera = CameraService()
     @StateObject private var level = LevelSensor()
+    @ObservedObject private var rotationBridge = RotationBridge.shared
 
     @State private var store: PresetStore?
     @State private var loadError: String?
@@ -434,7 +508,8 @@ struct ContentView: View {
             // 横竖屏、传感器形状、刘海侧全部来自相机服务同一帧发布的 OrientationState，
             // 不再用 GeometryReader 宽高在中途翻转，避免与 videoRotationAngle 错帧甩动
             let isLandscape = camera.orientation.isLandscape
-            let geom = CameraGeometry(viewSize: geo.size,
+            let viewSize = rotationBridge.stableViewSize ?? geo.size
+            let geom = CameraGeometry(viewSize: viewSize,
                                       aspect: camera.aspectRatio,
                                       isLandscape: isLandscape,
                                       sensorIsPortrait: camera.orientation.sensorIsPortrait)
@@ -494,9 +569,9 @@ struct ContentView: View {
 
                 // 对焦框 + 旁边调亮滑条：按有效画幅动态约束，横竖屏都不越界
                 if let pt = camera.focusIndicator {
-                    GeometryReader { g in
-                        let w = g.size.width
-                        let h = g.size.height
+                    GeometryReader { _ in
+                        let w = viewSize.width
+                        let h = viewSize.height
                         let c = geom.cropRect
                         let x = pt.x * w
                         let y = pt.y * h
@@ -568,7 +643,10 @@ struct ContentView: View {
                     portraitControls
                 }
             }
-            .onAppear { level.syncOrientation() }
+            .onAppear {
+                level.syncOrientation()
+                rotationBridge.camera = camera
+            }
         }
         .ignoresSafeArea()
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in

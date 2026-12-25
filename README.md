@@ -1,8 +1,17 @@
-# 一键拍照 13PM（v0.8：预览旋转与窗口同步过渡）
+# 一键拍照 13PM（v0.9：转场反向抵消，取景相对世界不动）
 
 iPhone 13 Pro Max 单机型、纯端侧「一键套用场景预设并拍照」App。**不联网、不调云端模型、照片直接进相册**，全部参数来自随包内置的 `presets_13pm_v0.1.json`（当前内容 `v0.5_bounded_exposure_and_ghostfree`：11 个场景）。
 
-> 状态：**v0.8 待真机覆盖重签与慢动作旋转回归**。由 Codemagic 免费云端编未签名 IPA，Windows 端 Sideloadly 覆盖安装；Bundle ID 固定 `com.oneclickcamera.app`，每 7 天同 Apple ID 覆盖重签不丢标定数据。
+> 状态：**v0.9 待真机覆盖重签与慢动作旋转回归**。由 Codemagic 免费云端编未签名 IPA，Windows 端 Sideloadly 覆盖安装；Bundle ID 固定 `com.oneclickcamera.app`，每 7 天同 Apple ID 覆盖重签不丢标定数据。
+
+## v0.9（结构性换层：原生式连续反向抵消）
+
+实机录屏证实 v0.6～v0.8 让 `AVCaptureConnection.videoRotationAngle` 去追系统旋转是错层：该属性只有 0/90/180/270 四个离散值，且不受 `UIViewControllerTransitionCoordinator` 事务管理，转手机时取景内容必然先跟着歪、过半再被硬拉回来。v0.9 改由系统转场驱动补偿：
+
+- **转场桥接**：新增 `RotationBridge.swift`，用 `UIViewControllerRepresentable` 桥接 `viewWillTransition(to:with:)`，在 `coordinator.animate(alongsideTransition:)` 里给预览容器施加与 `targetTransform` 严格反向的旋转，与窗口旋转共用同一事务、同一条动画曲线，逐帧抵消，取景内容相对桌面/世界保持不动。
+- **冻结连接角 + 无感归位**：转场期间冻结 `previewLayer.connection.videoRotationAngle`（拍照角继续独立跟随设备方向，成片方向不受影响）；转场结束在同一个禁动画 `CATransaction` 里把连接角切到目标角、容器 transform 归零，净角度为 0，画面不跳；横竖排控件与几何在此时一次性落定。
+- **容器不露黑角**：预览容器扩大到屏幕对角线并裁剪到屏幕边界，中心基准坐标系保证可见画幅与 4:3 / 1:1 / 16:9 的 `CameraGeometry` 严格一致；点按对焦改用 `CALayer.convert(_:from:)` 换算，兼容中心基准坐标与转场变换。
+- 11 场景参数、有界曝光、去鬼影和 4:3 单帧 / +0.7EV / AWB 白板基线全部未动。
 
 ## v0.8（修掉画面跟着手机动一下再被甩回来）
 

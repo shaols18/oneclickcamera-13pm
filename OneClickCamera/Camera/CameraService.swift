@@ -106,6 +106,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     var captureRotationAngle: CGFloat { orientation.captureAngle }
     private var rotationCoordinator: Any?   // iOS 17+ AVCaptureDevice.RotationCoordinator
     private var rotationObservations: [NSKeyValueObservation] = []
+    /// v0.9：转场期间冻结预览连接角，改由预览容器随系统转场事务做反向抵消
+    private var previewRotationFrozen = false
     @Published var volumeKeyShutter = false
     @Published var nightStackOverride: Int? = nil   // nil = 跟随场景；1/3/5 = 手动指定降噪帧数
 
@@ -212,11 +214,17 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
               let c = rotationCoordinator as? AVCaptureDevice.RotationCoordinator else { return }
         let preview = c.videoRotationAngleForHorizonLevelPreview
         let capture = c.videoRotationAngleForHorizonLevelCapture
+        let frozen = previewRotationFrozen
         if Thread.isMainThread {
-            MainActor.assumeIsolated { applyRotation(preview: preview, capture: capture) }
+            MainActor.assumeIsolated {
+                if frozen { applyCaptureRotation(capture) }
+                else { applyRotation(preview: preview, capture: capture) }
+            }
         } else {
             DispatchQueue.main.async { [weak self] in
-                self?.applyRotation(preview: preview, capture: capture)
+                guard let self else { return }
+                if frozen { self.applyCaptureRotation(capture) }
+                else { self.applyRotation(preview: preview, capture: capture) }
             }
         }
     }
@@ -227,8 +235,21 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             handleCoordinatorChange()
         } else {
             let angle = rotationAngle(for: interfaceOrientation)
-            applyRotation(preview: angle, capture: angle)
+            if previewRotationFrozen { applyCaptureRotation(angle) }
+            else { applyRotation(preview: angle, capture: angle) }
         }
+    }
+
+    /// 转场开始：冻结预览连接角（拍照角仍随设备更新，保证成片方向正确）
+    func freezePreviewRotation() {
+        previewRotationFrozen = true
+    }
+
+    /// 转场结束：按窗口已稳定的真实方向一次性落定，保证归位净角度为 0
+    func commitPreviewRotationAfterTransition() {
+        previewRotationFrozen = false
+        let angle = rotationAngle(for: interfaceOrientation)
+        applyRotation(preview: angle, capture: angle)
     }
 
     private static func normalizeAngle(_ a: CGFloat) -> CGFloat {
@@ -252,12 +273,14 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             sensorIsPortrait: (p == 90 || p == 270),
             notchOnRight: (interfaceOrientation == .landscapeLeft)
         )
-        // 按 Apple AVCam：预览角的赋值保持 CALayer 默认 transform 隐式动画，
-        // 让它与系统窗口旋转动画同步抵消，画面才不会跟着手机歪一下再被甩回来。
-        // 这里不能 setDisableActions(true)，也不自建 transform（会与连接角叠加双重旋转）。
+        // v0.9：连续过渡由预览容器随系统转场事务反向抵消，连接角只在
+        // 启动 / 切镜头 / 转场落定时瞬切，必须禁隐式动画，避免二次旋转。
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         setConnectionAngle(previewLayer.connection, angle: p)
         setConnectionAngle(photoOutput.connection(with: .video), angle: c)
         if orientation != state { orientation = state }
+        CATransaction.commit()
     }
 
     private func setConnectionAngle(_ conn: AVCaptureConnection?, angle: CGFloat) {
