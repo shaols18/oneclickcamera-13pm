@@ -36,7 +36,7 @@ enum PortraitRenderer {
 
     /// 从 AVDepthData 读取 float32 深度，取中心区域有效值中位数作为焦点距离。
     static func estimateFocusDistance(_ depth: AVDepthData) -> Float {
-        guard let fd = try? depth.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32) else { return 0 }
+        let fd = depth.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         let buf = fd.depthDataMap
         let w = CVPixelBufferGetWidth(buf)
         let h = CVPixelBufferGetHeight(buf)
@@ -104,8 +104,7 @@ enum PortraitRenderer {
     private static func makeDepthMask(depthData: AVDepthData,
                                       focusDistance: Float,
                                       targetSize: CGSize) -> CIImage? {
-        guard depthData.depthDataQuality != .invalid,
-              let fd = try? depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32) else { return nil }
+        let fd = depthData.converting(toDepthDataType: kCVPixelFormatType_DepthFloat32)
         let buf = fd.depthDataMap
         let w = CVPixelBufferGetWidth(buf)
         let h = CVPixelBufferGetHeight(buf)
@@ -210,23 +209,25 @@ enum PortraitRenderer {
     private static func radialMask(for rect: CGRect) -> CIImage {
         let w = max(64, Int(rect.width / 2))
         let h = max(64, Int(rect.height / 2))
+        let wf = CGFloat(w)
+        let hf = CGFloat(h)
         let colorSpace = CGColorSpaceCreateDeviceGray()
         let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
                             bytesPerRow: w, space: colorSpace,
                             bitmapInfo: CGImageAlphaInfo.none.rawValue)
         ctx?.setFillColor(UIColor.black.cgColor)
-        ctx?.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx?.fill(CGRect(x: 0, y: 0, width: wf, height: hf))
         ctx?.setFillColor(UIColor.white.cgColor)
-        let ellipse = CGRect(x: w * 0.12, y: h * 0.12, width: w * 0.76, height: h * 0.76)
+        let ellipse = CGRect(x: wf * 0.12, y: hf * 0.12, width: wf * 0.76, height: hf * 0.76)
         ctx?.fillEllipse(in: ellipse)
         guard let cg = ctx?.makeImage() else {
-            return CIImage(color: CIColor.black).cropped(to: CGRect(x: 0, y: 0, width: w, height: h))
+            return CIImage(color: CIColor.black).cropped(to: CGRect(x: 0, y: 0, width: wf, height: hf))
         }
         let ci = CIImage(cgImage: cg)
-        let feathered = ci.applyingFilter("CIGaussianBlur", parameters: ["inputRadius": CGFloat(w) * 0.14])
+        let feathered = ci.applyingFilter("CIGaussianBlur", parameters: ["inputRadius": wf * 0.14])
             .cropped(to: ci.extent)
-        let scaleX = rect.width / CGFloat(w)
-        let scaleY = rect.height / CGFloat(h)
+        let scaleX = rect.width / wf
+        let scaleY = rect.height / hf
         return feathered.applyingFilter("CILanczosScaleTransform", parameters: [
             "inputScale": scaleX,
             "inputAspectRatio": scaleY / max(scaleX, 0.0001)

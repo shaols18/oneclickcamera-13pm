@@ -148,7 +148,7 @@ final class ShutterCoordinator {
 final class ShutterControl: UIControl {
     let coord = ShutterCoordinator()
     private var holdTimer: Timer?
-    private var tracking = false
+    private var isHolding = false
     private var bursting = false
 
     init() {
@@ -182,11 +182,11 @@ final class ShutterControl: UIControl {
     }
 
     override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-        tracking = true
+        isHolding = true
         bursting = false
         holdTimer?.invalidate()
         holdTimer = Timer.scheduledTimer(withTimeInterval: 0.28, repeats: false) { [weak self] _ in
-            guard let self = self, self.tracking else { return }
+            guard let self = self, self.isHolding else { return }
             self.bursting = true
             self.coord.onBurstStart?()
         }
@@ -194,8 +194,8 @@ final class ShutterControl: UIControl {
     }
 
     override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
-        guard tracking else { return }
-        tracking = false
+        guard isHolding else { return }
+        isHolding = false
         holdTimer?.invalidate()
         holdTimer = nil
         if bursting {
@@ -207,7 +207,7 @@ final class ShutterControl: UIControl {
     }
 
     override func cancelTracking(with event: UIEvent?) {
-        tracking = false
+        isHolding = false
         holdTimer?.invalidate()
         holdTimer = nil
         if bursting {
