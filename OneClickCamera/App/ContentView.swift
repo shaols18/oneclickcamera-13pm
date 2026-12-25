@@ -8,6 +8,7 @@ import CoreMotion
 final class CameraPreviewContainer: UIView {
     private let previewLayer: AVCaptureVideoPreviewLayer
     private var targetRect: CGRect = .zero
+    private var didInitialLayout = false
     var onWindowAttach: (() -> Void)?
 
     init(previewLayer: AVCaptureVideoPreviewLayer) {
@@ -37,11 +38,17 @@ final class CameraPreviewContainer: UIView {
         super.layoutSubviews()
         let r = targetRect.isEmpty ? bounds : targetRect
         guard previewLayer.frame != r else { return }
-        // 关闭 CALayer 默认 0.25s 隐式动画，让 frame 与系统旋转动画同帧，避免二次甩动
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        previewLayer.frame = r
-        CATransaction.commit()
+        if !didInitialLayout {
+            // 仅在首帧落位时禁动画，避免从 .zero 缩放进场
+            didInitialLayout = true
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            previewLayer.frame = r
+            CATransaction.commit()
+        } else {
+            // 旋转时与 videoRotationAngle 的隐式动画同曲线落定，避免 frame 硬跳
+            previewLayer.frame = r
+        }
     }
 }
 

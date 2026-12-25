@@ -252,12 +252,12 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             sensorIsPortrait: (p == 90 || p == 270),
             notchOnRight: (interfaceOrientation == .landscapeLeft)
         )
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        // 按 Apple AVCam：预览角的赋值保持 CALayer 默认 transform 隐式动画，
+        // 让它与系统窗口旋转动画同步抵消，画面才不会跟着手机歪一下再被甩回来。
+        // 这里不能 setDisableActions(true)，也不自建 transform（会与连接角叠加双重旋转）。
         setConnectionAngle(previewLayer.connection, angle: p)
         setConnectionAngle(photoOutput.connection(with: .video), angle: c)
         if orientation != state { orientation = state }
-        CATransaction.commit()
     }
 
     private func setConnectionAngle(_ conn: AVCaptureConnection?, angle: CGFloat) {

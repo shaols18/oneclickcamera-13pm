@@ -1,14 +1,19 @@
-# 一键拍照 13PM（v0.7：旋转丝滑 + 单源同步 + 同帧几何）
+# 一键拍照 13PM（v0.8：预览旋转与窗口同步过渡）
 
 iPhone 13 Pro Max 单机型、纯端侧「一键套用场景预设并拍照」App。**不联网、不调云端模型、照片直接进相册**，全部参数来自随包内置的 `presets_13pm_v0.1.json`（当前内容 `v0.5_bounded_exposure_and_ghostfree`：11 个场景）。
 
-> 状态：**v0.7 待真机覆盖重签与慢动作旋转回归**。由 Codemagic 免费云端编未签名 IPA，Windows 端 Sideloadly 覆盖安装；Bundle ID 固定 `com.oneclickcamera.app`，每 7 天同 Apple ID 覆盖重签不丢标定数据。
+> 状态：**v0.8 待真机覆盖重签与慢动作旋转回归**。由 Codemagic 免费云端编未签名 IPA，Windows 端 Sideloadly 覆盖安装；Bundle ID 固定 `com.oneclickcamera.app`，每 7 天同 Apple ID 覆盖重签不丢标定数据。
+
+## v0.8（修掉画面跟着手机动一下再被甩回来）
+
+- **恢复预览层隐式旋转动画**：v0.7 为"避免二次甩动"在 `applyRotation` 与 `layoutSubviews` 里加了 `CATransaction.setDisableActions(true)`，反而关掉了 `AVCaptureVideoPreviewLayer` 通过 layer transform 做的旋转过渡；窗口连续转 45° 时预览补偿仍停在 0°，画面就跟着歪一下，过阈值后又硬跳 90° 甩回。v0.8 按 Apple AVCam 范例改为直接赋值 `videoRotationAngle`，让预览层旋转与 `previewLayer.frame` 走默认隐式动画、同曲线与系统窗口旋转抵消；仅在首帧落位时禁一次动画避免从 `.zero` 缩放进场。
+- 其余方向单源同步、几何统一、拍照参数链路与白板基线全部保持 v0.7 原样。
 
 ## v0.7（消除竖转横甩动与抖动）
 
 - **方向状态单一真相源**：`CameraService.OrientationState` 把预览角、拍照角、横竖屏、传感器形状与刘海侧在一次发布中提交，视图几何与控件不再从多个异步源各自推断。
 - **协调器 KVO 同步处理**：iOS 17+ 只保留 `AVCaptureDevice.RotationCoordinator` 一个写源，回调在主队列同步落定（遵循 Apple AVCam 范例，保留快速旋转序列顺序），删除其余三路 `syncRotation()` 通知与 `Task` 异步派发；iOS 16 只用设备方向通知单一入口。
-- **同事务落定 + 关掉隐式动画**：连接旋转角与状态在同一个 `CATransaction` 中提交，并关闭 `previewLayer.frame` 的 CALayer 默认 0.25s 隐式动画，让预览与系统旋转动画同帧，不再被重复重排和回弹通知打断。
+- **同事务落定**：连接旋转角与状态在同一个 `CATransaction` 中提交，不再被重复重排和回弹通知打断。（该版同时关闭了 `previewLayer.frame` 的隐式动画，经实机验证会破坏预览与窗口旋转的同步过渡，已在 v0.8 撤销。）
 - **拍照参数链路与白板基线未动**：4:3 单帧、+0.7EV、AWB、有界曝光、去鬼影规则全部保持原样。
 
 ## v0.6（按 iPhone 规则同步旋转、去掉鸡肋顶栏、横屏按键镜像）
