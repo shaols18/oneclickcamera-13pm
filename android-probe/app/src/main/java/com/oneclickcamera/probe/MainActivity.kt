@@ -19,7 +19,7 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.StreamConfigurationMap
-import android.media.ImageFormat
+import android.graphics.ImageFormat
 import android.media.ImageReader
 import android.os.Build
 import android.os.Bundle
@@ -45,6 +45,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
 
@@ -90,7 +91,7 @@ class MainActivity : Activity() {
         }
         root.addView(ScrollView(this).apply {
             addView(resultView, ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }, LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         setContentView(root)
 
@@ -268,7 +269,7 @@ class MainActivity : Activity() {
         sb.append("flashAvailable: ${c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE)}\n")
         sb.append("maxDigitalZoom: ${c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)}\n")
         if (Build.VERSION.SDK_INT >= 30) {
-            sb.append("zoomRestrictions: ${c.get(CameraCharacteristics.CONTROL_ZOOM_RESTRICTIONS)}\n")
+            sb.append("zoomRestrictions: ${c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)}\n")
         }
         sb.append("isoRange: ${fmtRange(c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE))}\n")
         sb.append("exposureTimeRange(ns): ${fmtRange(c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE))}\n")
@@ -281,14 +282,14 @@ class MainActivity : Activity() {
         sb.append("colorCorrectionAberrationModes: ${
             fmtIntArray(c.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES))
         }\n")
-        sb.append("maxFaceCount: ${c.get(CameraCharacteristics.STATS_INFO_MAX_FACE_COUNT)}\n")
+        sb.append("maxFaceCount: ${c.get(CameraCharacteristics.STATISTICS_INFO_MAX_FACE_COUNT)}\n")
         val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
         sb.append("capabilities: ${caps?.joinToString(", ") { capabilityName(it) } ?: "null"}\n")
-        sb.append("  HAS_MANUAL_SENSOR=${hasCap(caps, CameraCharacteristics.REQUEST_CAPABILITY_MANUAL_SENSOR)} " +
-            "MANUAL_POST_PROCESSING=${hasCap(caps, CameraCharacteristics.REQUEST_CAPABILITY_MANUAL_POST_PROCESSING)} " +
-            "RAW=${hasCap(caps, CameraCharacteristics.REQUEST_CAPABILITY_RAW)} " +
-            "DEPTH_OUTPUT=${if (Build.VERSION.SDK_INT >= 28) hasCap(caps, CameraCharacteristics.REQUEST_CAPABILITY_DEPTH_OUTPUT) else "n/a"} " +
-            "ULTRA_HDR=${if (Build.VERSION.SDK_INT >= 30) hasCap(caps, CameraCharacteristics.REQUEST_CAPABILITY_ULTRA_HIGH_RESOLUTION_SENSOR) else "n/a"}\n")
+        sb.append("  HAS_MANUAL_SENSOR=${hasCap(caps, CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)} " +
+            "MANUAL_POST_PROCESSING=${hasCap(caps, CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING)} " +
+            "RAW=${hasCap(caps, CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)} " +
+            "DEPTH_OUTPUT=${if (Build.VERSION.SDK_INT >= 28) hasCap(caps, CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT) else "n/a"} " +
+            "ULTRA_HDR=${if (Build.VERSION.SDK_INT >= 30) hasCap(caps, CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR) else "n/a"}\n")
         if (Build.VERSION.SDK_INT >= 28) {
             try {
                 sb.append("physicalCameraIds: ${c.physicalCameraIds.joinToString(", ")}\n")
@@ -309,16 +310,23 @@ class MainActivity : Activity() {
         }
         if (Build.VERSION.SDK_INT >= 28) {
             try {
-                val depthMap: StreamConfigurationMap? = c.get(CameraCharacteristics.DEPTH_AVAILABLE_DEPTH_STREAM_CONFIGURATIONS)
+                val depthConfigs = c.get(CameraCharacteristics.DEPTH_AVAILABLE_DEPTH_STREAM_CONFIGURATIONS)
                 sb.append("depthIsExclusive: ${c.get(CameraCharacteristics.DEPTH_DEPTH_IS_EXCLUSIVE)}\n")
-                dumpSizes(sb, "DEPTH16", depthMap?.getOutputSizes(ImageFormat.DEPTH16))
-                dumpSizes(sb, "DEPTH_POINT_CLOUD", depthMap?.getOutputSizes(ImageFormat.DEPTH_POINT_CLOUD))
-                dumpSizes(sb, "DEPTH_JPEG", depthMap?.getOutputSizes(ImageFormat.DEPTH_JPEG))
+                dumpSizes(sb, "DEPTH16", depthSizes(depthConfigs, ImageFormat.DEPTH16))
+                dumpSizes(sb, "DEPTH_POINT_CLOUD", depthSizes(depthConfigs, ImageFormat.DEPTH_POINT_CLOUD))
+                dumpSizes(sb, "DEPTH_JPEG", depthSizes(depthConfigs, ImageFormat.DEPTH_JPEG))
             } catch (e: Exception) {
                 sb.append("depthConfigs: ERROR ${e.message}\n")
             }
         }
         sb.append("\n")
+    }
+
+    private fun depthSizes(
+        configs: Array<android.hardware.camera2.params.StreamConfiguration>?,
+        format: Int
+    ): Array<Size>? {
+        return configs?.filter { !it.isInput && it.format == format }?.map { it.size }?.toTypedArray()
     }
 
     private fun dumpSizes(sb: StringBuilder, label: String, sizes: Array<Size>?) {
@@ -553,9 +561,8 @@ class MainActivity : Activity() {
         var jpegReader: ImageReader? = null
         var st: SurfaceTexture? = null
         try {
-            val depthMap: StreamConfigurationMap? = c?.get(CameraCharacteristics.DEPTH_AVAILABLE_DEPTH_STREAM_CONFIGURATIONS)
-            val depthSizes = depthMap?.getOutputSizes(ImageFormat.DEPTH16)
-            val dSize = pickSize(depthSizes, 2_000_000)
+            val depthConfigs = c?.get(CameraCharacteristics.DEPTH_AVAILABLE_DEPTH_STREAM_CONFIGURATIONS)
+            val dSize = pickSize(depthSizes(depthConfigs, ImageFormat.DEPTH16), 2_000_000)
             if (dSize == null) {
                 sb.append("DEPTH16: NOT_DECLARED\n\n"); return
             }
@@ -641,15 +648,15 @@ class MainActivity : Activity() {
         else -> "unknown($v)"
     }
     private fun capabilityName(v: Int): String = when (v) {
-        CameraCharacteristics.REQUEST_CAPABILITY_MANUAL_SENSOR -> "MANUAL_SENSOR"
-        CameraCharacteristics.REQUEST_CAPABILITY_MANUAL_POST_PROCESSING -> "MANUAL_POST_PROCESSING"
-        CameraCharacteristics.REQUEST_CAPABILITY_RAW -> "RAW"
-        CameraCharacteristics.REQUEST_CAPABILITY_PRIVATE_REPROCESSING -> "PRIVATE_REPROCESSING"
-        CameraCharacteristics.REQUEST_CAPABILITY_YUV_REPROCESSING -> "YUV_REPROCESSING"
-        CameraCharacteristics.REQUEST_CAPABILITY_DEPTH_OUTPUT -> "DEPTH_OUTPUT"
-        CameraCharacteristics.REQUEST_CAPABILITY_LOGICAL_MULTI_CAMERA -> "LOGICAL_MULTI_CAMERA"
-        CameraCharacteristics.REQUEST_CAPABILITY_MONOCHROME -> "MONOCHROME"
-        else -> if (Build.VERSION.SDK_INT >= 30 && v == CameraCharacteristics.REQUEST_CAPABILITY_ULTRA_HIGH_RESOLUTION_SENSOR) "ULTRA_HIGH_RESOLUTION_SENSOR"
+        CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR -> "MANUAL_SENSOR"
+        CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING -> "MANUAL_POST_PROCESSING"
+        CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW -> "RAW"
+        CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_PRIVATE_REPROCESSING -> "PRIVATE_REPROCESSING"
+        CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_YUV_REPROCESSING -> "YUV_REPROCESSING"
+        CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT -> "DEPTH_OUTPUT"
+        CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA -> "LOGICAL_MULTI_CAMERA"
+        CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MONOCHROME -> "MONOCHROME"
+        else -> if (Build.VERSION.SDK_INT >= 30 && v == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR) "ULTRA_HIGH_RESOLUTION_SENSOR"
         else "cap_$v"
     }
 }
