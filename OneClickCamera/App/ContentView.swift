@@ -36,16 +36,16 @@ struct PreviewView: UIViewRepresentable {
 
 // MARK: - 全屏手势宿主（捏合 / 点按对焦 / 双击切焦段 / 长按锁 AE-AF）
 
-private final class GestureCoordinator {
+final class GestureCoordinator {
+    var pinchStart: CGFloat = 1.0
     var onTap: ((CGPoint, CGPoint) -> Void)?      // (预览归一化坐标, 设备坐标)
     var onDoubleTap: (() -> Void)?
     var onLongPress: ((CGPoint, CGPoint) -> Void)?
     var onPinchBegin: (() -> Void)?
     var onPinchChange: ((CGFloat) -> Void)?
-    private var pinchStart: CGFloat = 1.0
 }
 
-private final class GestureHost: UIView {
+final class GestureHost: UIView {
     let coord = GestureCoordinator()
     private weak var previewLayer: AVCaptureVideoPreviewLayer?
 
@@ -99,10 +99,10 @@ private final class GestureHost: UIView {
 
     @objc private func handlePinch(_ g: UIPinchGestureRecognizer) {
         if g.state == .began {
-            pinchStart = g.scale
+            coord.pinchStart = g.scale
             coord.onPinchBegin?()
         } else if g.state == .changed {
-            coord.onPinchChange?(g.scale / max(pinchStart, 0.001))
+            coord.onPinchChange?(g.scale / max(coord.pinchStart, 0.001))
         }
     }
 }
@@ -136,7 +136,7 @@ struct GestureHostView: UIViewRepresentable {
 
 // MARK: - 快门按钮（单击即拍，长按连拍）
 
-private final class ShutterCoordinator {
+final class ShutterCoordinator {
     var onTap: (() -> Void)?
     var onBurstStart: (() -> Void)?
     var onBurstEnd: (() -> Void)?
@@ -144,7 +144,7 @@ private final class ShutterCoordinator {
     var isBursting = false
 }
 
-private final class ShutterControl: UIView {
+final class ShutterControl: UIView {
     let coord = ShutterCoordinator()
 
     init() {
@@ -253,14 +253,18 @@ struct AspectMask: View {
             let h = g.size.height
             let boxW = min(w, h * ratio)
             let boxH = boxW / ratio
-            let x = (w - boxW) / 2
-            let y = (h - boxH) / 2
-            Path { p in
-                p.addRect(CGRect(x: 0, y: 0, width: w, height: h))
-                p.addRoundedRect(in: CGRect(x: x, y: y, width: boxW, height: boxH),
-                                 cornerSize: CGSize(width: 5, height: 5))
+            let x = max((w - boxW) / 2, 0)
+            let y = max((h - boxH) / 2, 0)
+            let shade = Color.black.opacity(0.55)
+            VStack(spacing: 0) {
+                shade.frame(height: y)
+                HStack(spacing: 0) {
+                    shade.frame(width: x)
+                    Color.clear.frame(width: boxW, height: boxH)
+                    shade.frame(width: x)
+                }
+                shade.frame(height: max(h - y - boxH, 0))
             }
-            .fill(Color.black.opacity(0.55), rule: FillStyle(evenOdd: true))
         }
         .allowsHitTesting(false)
     }

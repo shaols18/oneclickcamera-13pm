@@ -1,8 +1,20 @@
-# 一键拍照 13PM（v0.1 首版工程）
+# 一键拍照 13PM（v0.2：原生手感 + 远处暗光）
 
-iPhone 13 Pro Max 单机型、纯端侧「一键套用场景预设并拍照」App。**不联网、不调云端模型、照片直接进相册**，全部参数来自随包内置的 `presets_13pm_v0.1.json`。
+iPhone 13 Pro Max 单机型、纯端侧「一键套用场景预设并拍照」App。**不联网、不调云端模型、照片直接进相册**，全部参数来自随包内置的 `presets_13pm_v0.1.json`（当前内容 `v0.3_native_handfeel_and_telephoto_lowlight`：9 个复核场景 + 新增「远处暗光 / 长焦静物」）。
 
-> 状态：**v0.1 待真机标定**。本机为 Windows，无法编译 Swift；代码按 Apple 官方公开 API 逐项核对，首次编译以 GitHub Actions 结果为准。
+> 状态：**v0.2 待真机覆盖重签与标定**。由 Codemagic 免费云端编未签名 IPA，Windows 端 Sideloadly 覆盖安装；Bundle ID 固定 `com.oneclickcamera.app`，每 7 天同 Apple ID 覆盖重签不丢标定数据。
+
+## v0.2 新增（对齐原生相机拍照习惯）
+
+- **连续变焦**：捏合 / 变焦滑条 0.5x–6x，同镜头内 `videoZoomFactor` 平滑缩放，跨档切实体镜头；双击 0.5x ↔ 1x。
+- **点按对焦 + 取景页 EV 滑条**：点哪对哪、测光点跟随，EV 从设置页挪到取景页，调 EV 不打断 AE 收敛。
+- **长按锁定 AE/AF**：0.45 秒长按出现「曝光/自动锁定」黄条，点按画面解除。
+- **快门长按连拍**：单击即拍，长按连续拍摄（连拍固定单帧，避免拖影）。
+- **原生构图辅助**：水平仪、九宫格、1:1 / 16:9 画幅中心裁剪。
+- **其他原生习惯**：左下角最近一张缩略图（点击跳系统相册）、3s/10s 定时、闪光灯关/开/自动、音量键快门（KVO 音量变化，静音或耳机下可能不触发）。
+- **标定 CSV 新增 `zoom_factor` 末列**，兼容上一版 16 列旧文件；设置页可手动指定暗光叠加帧数（跟随场景 / 1 / 3 / 5）。
+
+> 原生相机的人像虚化/后期调光圈与美颜留待 **v0.3** 单独打磨；系统原生 Smart HDR、深度融合、夜景多帧、摄影风格、Live Photo 属第三方不可复刻能力。
 
 ## 文件树
 
@@ -12,12 +24,13 @@ OneClickCamera13PM/
 ├── .github/workflows/build-unsigned.yml     # macOS runner 编未签名 IPA
 ├── OneClickCamera/
 │   ├── App/OneClickCameraApp.swift          # App 入口 + 深链 oneclickcamera://preset/<id>
-│   ├── App/ContentView.swift                # 8+1 场景、一键快门、EV 微调、评分/废片标记
-│   ├── Camera/CameraService.swift           # AVFoundation 会话、实体镜头、曝光/白平衡、拍照与存相册
+│   ├── App/ContentView.swift                # 10 场景、原生手势与控件、一键快门/连拍、评分/废片标记
+│   ├── Camera/CameraService.swift           # AVFoundation 会话、变焦/对焦/AE-AF 锁定、曝光/白平衡、定时/画幅/存相册
 │   ├── Camera/PresetStore.swift             # 预设 JSON 解码 + 硬件能力校验
-│   ├── Camera/CalibrationLog.swift          # 本地 CSV 标定日志
+│   ├── Camera/CalibrationLog.swift          # 本地 CSV 标定日志（含 zoom_factor）
 │   ├── Widget/OneClickWidget.swift          # 锁屏/主屏小组件（深链入口）
-│   └── Resources/presets_13pm_v0.1.json     # 8 核心 + 1 可选演唱会预设（原样纳入）
+│   └── Resources/presets_13pm_v0.1.json     # 9 核心 + 1 可选演唱会（含远处暗光长焦）
+├── codemagic.yaml                           # Codemagic 免费云端构建未签名 IPA
 ├── CALIBRATION.md                           # 真机标定记录表与判定规则
 └── README.md
 ```

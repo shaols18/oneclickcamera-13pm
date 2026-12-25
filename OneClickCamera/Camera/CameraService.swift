@@ -836,7 +836,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                     if self.isBursting {
                         if self.burstRemaining > 0 {
                             self.burstRemaining -= 1
-                            self.captureOnce(evDelta: rec.userEVDelta, burst: true)
+                            self.captureOnce(evDelta: pending.record.userEVDelta, burst: true)
                         } else {
                             self.stopBurst()
                         }
