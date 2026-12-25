@@ -735,7 +735,7 @@ struct ContentView: View {
         GeometryReader { g in
             let topInset = max(g.safeAreaInsets.top, 10)
             let bottomInset = max(g.safeAreaInsets.bottom, 10)
-            let sideInset = max(g.safeAreaInsets.right, 14)
+            let sideInset = max(g.safeAreaInsets.trailing, 14)
             VStack(spacing: 0) {
                 if notchOnRight {
                     // 刘海/灵动岛在右边中央：右侧上下两段排布，中段留空

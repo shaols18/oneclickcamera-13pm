@@ -208,7 +208,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         videoRotationAngle = angle
         previewIsPortrait = (angle == 90 || angle == 270)
         guard let conn = previewLayer.connection else { return }
-        if conn.isVideoRotationAngleSupported(angle) {
+        if #available(iOS 17.0, *), conn.isVideoRotationAngleSupported(angle) {
             conn.videoRotationAngle = angle
         } else {
             conn.videoOrientation = videoOrientation(for: angle)
@@ -218,7 +218,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     private func applyCaptureRotation(_ angle: CGFloat) {
         captureRotationAngle = angle
         guard let conn = photoOutput.connection(with: .video) else { return }
-        if conn.isVideoRotationAngleSupported(angle) {
+        if #available(iOS 17.0, *), conn.isVideoRotationAngleSupported(angle) {
             conn.videoRotationAngle = angle
         } else {
             conn.videoOrientation = videoOrientation(for: angle)
