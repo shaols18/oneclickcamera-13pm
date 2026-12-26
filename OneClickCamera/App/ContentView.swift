@@ -43,15 +43,14 @@ final class PreviewClippingView: UIView {
         overlay.setBaseSizes(preview: preview, crop: crop)
     }
 
-    /// 由 RotationBridge 每帧直调：只设 spinView.transform。
+    /// 由 RotationBridge 每帧直调：只设 spinView.transform（+phi，世界补偿）。
     /// 覆盖层随偏离整档的角度连续淡出/淡入（约 17° 内淡入），
-    /// 几何切换发生在 alpha = 0 时，既不斜转、也无末帧硬跳。
+    /// 帧缓冲内成片区恒为居中矩形（不转置），既不斜转、也无末帧硬跳。
     func applyRotation(angle: CGFloat) {
         spinView.transform = CGAffineTransform(rotationAngle: angle)
-        let phi = Double(-angle)
-        let quarter = Int(round(phi / (.pi / 2)))
-        let dist = abs(phi - Double(quarter) * (.pi / 2))
-        overlay.setQuarter(quarter)
+        let a = Double(abs(angle))
+        let quarter = (a / (.pi / 2)).rounded()
+        let dist = abs(a - quarter * (.pi / 2))
         overlay.alpha = CGFloat(min(1.0, max(0.0, 1.0 - dist / 0.30)))
     }
 
@@ -61,14 +60,16 @@ final class PreviewClippingView: UIView {
     }
 }
 
-/// 固定的压暗与九宫格覆盖层：自身永不旋转，只按落定象限切换轴对齐几何。
+/// 固定的压暗与九宫格覆盖层：自身永不旋转。
+/// v0.11.5：窗口锁竖屏后，物理屏幕在帧缓冲里的成片区横竖都是同一个居中矩形
+/// （竖屏 4:3 = 428×571，横屏 4:3 只是同一个物理区域换个握持方向），
+/// 所以不再按象限转置——之前转置会让压暗边与九宫格在换象限时跳位。
 private final class FrameOverlayView: UIView {
     private let barLayer = CAShapeLayer()
     private let dimLayer = CAShapeLayer()
     private let gridLayer = CAShapeLayer()
     private var basePreview: CGSize = .zero
     private var baseCrop: CGSize = .zero
-    private var quarter: Int = 0
 
     var showsGrid: Bool = true {
         didSet {
@@ -102,12 +103,6 @@ private final class FrameOverlayView: UIView {
         redraw()
     }
 
-    func setQuarter(_ q: Int) {
-        guard quarter != q else { return }
-        quarter = q
-        redraw()
-    }
-
     override func layoutSubviews() {
         super.layoutSubviews()
         redraw()
@@ -118,11 +113,9 @@ private final class FrameOverlayView: UIView {
         guard bounds.width > 1, bounds.height > 1,
               basePreview.width > 1, basePreview.height > 1 else { return }
 
-        let transposed = (quarter % 2 != 0)
-        let s = transposed ? CGSize(width: basePreview.height, height: basePreview.width)
-                           : basePreview
-        let c0 = (baseCrop.width > 1 && baseCrop.height > 1) ? baseCrop : basePreview
-        let c = transposed ? CGSize(width: c0.height, height: c0.width) : c0
+        // v0.11.5：帧缓冲内成片区恒为居中矩形，不随象限转置
+        let s = basePreview
+        let c = (baseCrop.width > 1 && baseCrop.height > 1) ? baseCrop : basePreview
 
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         let big = CGRect(x: -10, y: -10, width: bounds.width + 20, height: bounds.height + 20)
@@ -270,10 +263,14 @@ struct PreviewView: UIViewRepresentable {
 }
 
 /// 顶部单个图标的 UIKit 旋转宿主。
-/// 位置固定在竖屏顶部不动，RotationBridge 每帧直设 UIView.transform = -phi，
+/// 位置固定在机身竖屏原地，RotationBridge 每帧直设 UIView.transform = -phi，
 /// 于是图标与文字随机身转 90°、零 SwiftUI 重绘。
+/// 变焦档位行（zoomBaseCenter != nil）走 registerZoomHost：旋转时中心沿 y 让位，
+/// 保证转 90° 后仍与快门保持恒定间距、不压快门。
 struct RotatingIconHost<Content: View>: UIViewRepresentable {
     let content: Content
+    var zoomBaseCenter: CGPoint? = nil
+    var zoomRowSize: CGSize = .zero
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -291,17 +288,26 @@ struct RotatingIconHost<Content: View>: UIViewRepresentable {
             hc.view.bottomAnchor.constraint(equalTo: host.bottomAnchor)
         ])
         context.coordinator.hosting = hc
-        RotationBridge.shared.registerRotatingHost(host)
+        if let base = zoomBaseCenter {
+            RotationBridge.shared.registerZoomHost(host, baseCenter: base, rowSize: zoomRowSize)
+        } else {
+            RotationBridge.shared.registerRotatingHost(host)
+        }
         return host
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.hosting?.rootView = content
-        RotationBridge.shared.registerRotatingHost(uiView)
+        if let base = zoomBaseCenter {
+            RotationBridge.shared.registerZoomHost(uiView, baseCenter: base, rowSize: zoomRowSize)
+        } else {
+            RotationBridge.shared.registerRotatingHost(uiView)
+        }
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
         RotationBridge.shared.unregisterRotatingHost(uiView)
+        RotationBridge.shared.unregisterZoomHost(uiView)
     }
 
     final class Coordinator {
@@ -1014,7 +1020,9 @@ struct ContentView: View {
                 HStack(spacing: 22) {
                     ForEach(LensKey.allCases) { compactLensButton($0, size: 46) }
                 }
-                .frame(width: 182, height: 46)
+                .frame(width: 182, height: 46),
+                zoomBaseCenter: CGPoint(x: w / 2, y: h - 249),
+                zoomRowSize: CGSize(width: 182, height: 46)
             )
             .frame(width: 182, height: 46)
             .position(x: w / 2, y: h - 249)

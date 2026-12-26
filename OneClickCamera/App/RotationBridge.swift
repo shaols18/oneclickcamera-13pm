@@ -3,16 +3,16 @@ import UIKit
 import QuartzCore
 import CoreMotion
 
-/// v0.11.4 旋转架构：窗口锁定竖屏 + CoreMotion 单角实时跟手自驱。
+/// v0.11.5 旋转架构：窗口锁定竖屏 + CoreMotion 单角实时跟手自驱。
 ///
-/// 相比 v0.11.3 去掉「45° 阈值触发 + 0.38s 固定 smoothstep」的延迟动画：
-///   · displayAngle 每帧指数逼近低通后的重力角（τ=0.035s，仅约 2 帧跟手延迟）；
-///   · 只在设备接近静止且已贴近 90° 整数倍时做连续指数轻吸附（τ=0.14s），
-///     没有固定时长收尾、没有末帧硬跳；
-///   · 预览连接角恒定 90°、全程零切换；预览容器 transform = -phi 逐帧直驱；
-///   · 旋转宿主（顶部三图标、变焦档位）transform = -phi 逐帧直驱；
-///   · 九宫格 / 压暗由 PreviewClippingView 的固定覆盖层绘制，转场中隐藏、
-///     落定后按旋转后的成片区几何显示，全程不斜转；
+/// 角度符号（v0.11.5 修正，之前预览与图标用了同一个符号，导致横屏时世界朝错误方向转）：
+///   · phi = 机身顺时针重力角（竖持 0，顺时针横持 +π/2）；
+///   · 预览容器 / 旋转容器 transform = +phi：抵消画面相对机身的逆时针偏转，世界稳定不动；
+///   · 顶部图标 / 变焦档位宿主 transform = -phi：转成世界正立（90° 横躺可读）；
+///   · 变焦档位行随 |sin phi| 沿机身纵向让位，旋转后与快门保持恒定 30pt 间距，不压快门；
+///   · 预览连接角恒定 90°、全程零切换；
+///   · 九宫格 / 压暗由固定覆盖层绘制，帧缓冲内成片区恒为居中矩形（不转置），
+///     转场中按偏离整档角度淡出、落定淡入；
 ///   · 拍照连接角 = 90° - targetQuarter*90°，由滞回象限独立保证成片方向正确。
 ///
 /// 所有逐帧变换都直接改 UIView.transform，不写 @Published、不触发 SwiftUI 重绘。
@@ -35,6 +35,12 @@ final class RotationBridge: ObservableObject {
         init(_ v: UIView) { view = v }
     }
     private var rotatingHosts: [WeakView] = []
+
+    /// 变焦档位行：旋转 90° 后纵向占满整行长度（182pt），必须随旋转沿机身纵向让位，
+    /// 才能与快门保持恒定间距、不被快门盖住。
+    private weak var zoomHost: UIView?
+    private var zoomBaseCenter: CGPoint = .zero
+    private var zoomRowSize: CGSize = .zero
 
     /// 象限（0/±1/±2）：仅用于拍照角与水平仪参考，非逐帧显示角
     private(set) var targetQuarter: Int = 0
@@ -91,6 +97,19 @@ final class RotationBridge: ObservableObject {
 
     func unregisterRotatingHost(_ view: UIView) {
         rotatingHosts.removeAll { $0.view == nil || $0.view === view }
+    }
+
+    /// 变焦档位行注册：baseCenter 为竖屏静止时的中心（与 SwiftUI .position 一致），
+    /// rowSize 为整行尺寸（182×46）。旋转时中心沿 y 让位，保证与快门恒定间距。
+    func registerZoomHost(_ view: UIView, baseCenter: CGPoint, rowSize: CGSize) {
+        zoomHost = view
+        zoomBaseCenter = baseCenter
+        zoomRowSize = rowSize
+        applyDisplayAngle()
+    }
+
+    func unregisterZoomHost(_ view: UIView) {
+        if zoomHost === view { zoomHost = nil }
     }
 
     // MARK: - 重力 → 连续角（实时跟手）
@@ -153,15 +172,29 @@ final class RotationBridge: ObservableObject {
     // MARK: - 应用变换（纯 UIKit，无 SwiftUI 重绘）
 
     private func applyDisplayAngle() {
-        let angle = CGFloat(-displayAngle)
+        let previewAngle = CGFloat(displayAngle)   // 世界补偿：顺时针 +phi
+        let hostAngle = CGFloat(-displayAngle)     // 控件/图标：转成世界正立 -phi
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        previewContainer?.transform = CGAffineTransform(rotationAngle: angle)
-        clippingView?.applyRotation(angle: angle)
+        previewContainer?.transform = CGAffineTransform(rotationAngle: previewAngle)
+        clippingView?.applyRotation(angle: previewAngle)
         for box in rotatingHosts {
-            box.view?.transform = CGAffineTransform(rotationAngle: angle)
+            box.view?.transform = CGAffineTransform(rotationAngle: hostAngle)
+        }
+        if let z = zoomHost {
+            z.transform = CGAffineTransform(rotationAngle: hostAngle)
+            z.center = CGPoint(x: zoomBaseCenter.x, y: zoomBaseCenter.y - zoomSlide())
         }
         CATransaction.commit()
+    }
+
+    /// 变焦行旋转后纵向半高 = (h/2)|cos φ| + (w/2)|sin φ|；
+    /// 让位量 = 该半高 − 静止半高（竖屏 0，横屏 68pt），使行底边与快门恒距 30pt。
+    private func zoomSlide() -> CGFloat {
+        guard zoomRowSize.width > 1, zoomRowSize.height > 1 else { return 0 }
+        let a = abs(displayAngle)
+        let halfExtent = zoomRowSize.height / 2 * abs(cos(a)) + zoomRowSize.width / 2 * abs(sin(a))
+        return halfExtent - zoomRowSize.height / 2
     }
 
     private func applyDisplayAngle(to view: UIView) {
