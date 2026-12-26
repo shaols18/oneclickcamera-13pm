@@ -800,7 +800,7 @@ struct ContentView: View {
                 // 竖屏时的「顶部黑边」自然转到横屏的一侧，「底部黑边」转到另一侧，
                 // 两组按钮都留在黑边内，不压取景画面、也没有明暗跳变。
                 topControlBar
-                bottomControlBar(geom)
+                bottomControlBar
             }
             .onAppear {
                 level.syncOrientation()
@@ -962,28 +962,28 @@ struct ContentView: View {
     }
 
     /// 对标 iPhone 原生相机三行布局（位置逐项量测自参考图，428×926pt）：
-    ///  · 变焦档位 `.5 / 1x / 3`：成片区底边上方 42pt，居中（参考图 y≈677pt）；
-    ///  · 快门 84pt 白圆：成片区底边下方 44pt，居中（参考图中心 y≈772pt）；
+    ///  · 变焦档位 `.5 / 1x / 3`：距窗口底边 249pt（参考图中心 y≈677pt）；
+    ///  · 快门 84pt 白圆：距窗口底边 154pt（参考图中心 y≈772pt）；
     ///    右侧同排放黄圈六点场景入口（参考图中心 x≈368pt）；
     ///  · 最底行：左相册圆、中间场景切换胶囊、右实时参数圆（参考图中心 y≈869pt）。
-    /// 所有行以 geom.cropRect / 窗口底边定位，横竖屏共用一套树、原地旋转。
-    private func bottomControlBar(_ geom: CameraGeometry) -> some View {
+    /// 三行一律锚定窗口底边而非成片区：无论 4:3 / 16:9 / 1:1，按钮位置固定不跳动，
+    /// 横竖屏共用一套树原地旋转，不会因成片框变高而挤出屏幕。
+    private var bottomControlBar: some View {
         GeometryReader { g in
             let w = g.size.width
             let h = g.size.height
-            let cropBottom = geom.cropRect.maxY
             let safeBottom = max(windowSafeArea().bottom, 10)
 
             HStack(spacing: 22) {
                 ForEach(LensKey.allCases) { compactLensButton($0, size: 46) }
             }
-            .position(x: w / 2, y: cropBottom - 42)
+            .position(x: w / 2, y: h - 249)
 
             sizedShutterButton(84)
-                .position(x: w / 2, y: cropBottom + 44)
+                .position(x: w / 2, y: h - 154)
 
             sceneGridButton(size: 46)
-                .position(x: w - 60, y: cropBottom + 48)
+                .position(x: w - 60, y: h - 150)
 
             thumbnailButton(size: 46)
                 .position(x: 61, y: h - safeBottom - 23)

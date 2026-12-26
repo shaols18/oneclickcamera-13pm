@@ -2,14 +2,12 @@ import SwiftUI
 
 /// 取景与成片的唯一几何数据源。
 ///
-/// v0.9.7 定案（按 iPhone 的实际取景方式）：
-///  · 预览层按**完整传感器比例**内接于屏幕（fit，不裁切），所以 4:3 时画面
-///    上下/左右会留出黑边，按钮正好落在黑边里，不遮挡任何取景内容；
-///  · 成片再从这块完整传感器画面按 sensorFraction 居中裁出，
-///    「所见即成片」，不会出现拍了却在取景里看不到的东西；
-///  · 非 4:3 时，传感器预览里超出成片区的部分额外压暗提示；
-///  · 4:3 时 sensorFraction = (1,1)，成片区 = 预览区，只留四周黑边，
-///    不额外压暗画面本身。
+/// v0.10.2 统一定案（一条规则管住全部 3 种比例 × 2 种方向）：
+///  · 成片区始终沿屏幕**短边铺满**——竖屏满宽、横屏满高，再按有效比例算另一边；
+///  · 完整传感器预览 = 成片尺寸 / sensorFraction，始终严格等于传感器比例，不拉伸；
+///  · 因此压暗/黑边只出现在长边多余的上下（竖屏）或左右（横屏）：
+///    竖屏绝不出现左右压黑，横屏绝不出现上下压黑；
+///  · 所有比例预览尺寸在横竖之间严格互为转置，旋转补偿不需要特殊分支。
 struct CameraGeometry {
     let viewSize: CGSize
     let aspect: PhotoAspect
@@ -35,27 +33,6 @@ struct CameraGeometry {
         }
     }
 
-    /// 完整传感器预览在屏幕上的矩形：按传感器比例**内接**（fit）于屏幕。
-    ///
-    /// 428×926 竖屏：传感器 3:4 → 428×570.67，上下各留 177.7 黑边；
-    /// 926×428 横屏：传感器 4:3 → 570.67×428，左右各留 177.7 黑边。
-    /// 两者宽高恰好互换，所以转场落定时直接转置旧尺寸即可。
-    var previewFillRect: CGRect {
-        let w = max(viewSize.width, 1)
-        let h = max(viewSize.height, 1)
-        let t = sensorAspect
-        let bw: CGFloat
-        let bh: CGFloat
-        if w / h > t {
-            bh = h
-            bw = h * t
-        } else {
-            bw = w
-            bh = w / t
-        }
-        return CGRect(x: (w - bw) / 2, y: (h - bh) / 2, width: bw, height: bh)
-    }
-
     /// 从完整传感器裁成有效画幅时，保留的宽、高比例
     var sensorFraction: (x: CGFloat, y: CGFloat) {
         let s = sensorAspect
@@ -67,35 +44,42 @@ struct CameraGeometry {
         }
     }
 
-    /// 有效画幅（= 最终成片）在屏幕上的矩形，居中于 sensor 预览内。
+    /// 有效画幅（= 最终成片）：沿屏幕短边铺满，按有效比例算另一边。
     ///
-    /// 例（428×926 竖屏，预览 428×570.67）：
-    ///  · 4:3  → f=(1, 1)    → 428×570.67，与预览重合；
-    ///  · 16:9 → f=(0.75, 1) → 321×570.67，预览左右各 53.5 压暗；
-    ///  · 1:1  → f=(1, 0.75) → 428×428，预览上下各 71.3 压暗。
+    /// 428×926 竖屏：4:3→428×570.7、16:9→428×760.9、1:1→428×428（均满宽）；
+    /// 926×428 横屏：4:3→570.7×428、16:9→760.9×428、1:1→428×428（均满高）。
     var cropRect: CGRect {
-        let p = previewFillRect
+        let w = max(viewSize.width, 1)
+        let h = max(viewSize.height, 1)
+        let t = effectiveAspect
+        let bw: CGFloat
+        let bh: CGFloat
+        if isLandscape {
+            bh = h
+            bw = h * t
+        } else {
+            bw = w
+            bh = w / t
+        }
+        return CGRect(x: (w - bw) / 2, y: (h - bh) / 2, width: bw, height: bh)
+    }
+
+    /// 完整传感器预览：由成片反推，始终等于传感器比例（videoGravity=.resizeAspectFill 不裁不拉伸）。
+    /// 竖屏 16:9 为 570.7×760.9；横屏 16:9 为 760.9×570.7，两者严格互为转置。
+    var previewFillRect: CGRect {
+        let c = cropRect
         let f = sensorFraction
-        let bw = p.width * f.x
-        let bh = p.height * f.y
-        return CGRect(x: p.midX - bw / 2, y: p.midY - bh / 2, width: bw, height: bh)
+        let pw = c.width / f.x
+        let ph = c.height / f.y
+        return CGRect(x: c.midX - pw / 2, y: c.midY - ph / 2, width: pw, height: ph)
     }
 
     /// 成片区提示矩形（视图坐标）：恒等于 cropRect。
     /// 同时用于「非成片区压暗」和「只允许在成片区内对焦/锁定」。
     var cropHintRect: CGRect? { cropRect }
 
-    /// previewLayer 应占据的 frame：full sensor 预览 = cropRect / sensorFraction，
-    /// 与 previewFillRect 一致（videoGravity = .resizeAspectFill 正好铺满不裁）。
-    var previewLayerRect: CGRect {
-        let c = cropRect
-        let f = sensorFraction
-        let pw = c.width / f.x
-        let ph = c.height / f.y
-        return CGRect(x: viewSize.width / 2 - pw / 2,
-                      y: viewSize.height / 2 - ph / 2,
-                      width: pw, height: ph)
-    }
+    /// previewLayer 应占据的 frame，与 previewFillRect 一致。
+    var previewLayerRect: CGRect { previewFillRect }
 
     /// 从已按 EXIF 转正的 UIImage（比例 = sensorAspect）按同一比例裁出成片区域
     func cropRect(inImageSize size: CGSize) -> CGRect {
