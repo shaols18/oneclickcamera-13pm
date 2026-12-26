@@ -84,7 +84,7 @@ final class CameraPreviewContainer: UIView {
         layer.addSublayer(dimLayer)
 
         gridLayer.fillColor = nil
-        gridLayer.strokeColor = UIColor.white.withAlphaComponent(0.45).cgColor
+        gridLayer.strokeColor = UIColor.white.withAlphaComponent(0.72).cgColor
         gridLayer.lineWidth = 0.8
         layer.addSublayer(gridLayer)
     }
@@ -800,7 +800,7 @@ struct ContentView: View {
                 // 竖屏时的「顶部黑边」自然转到横屏的一侧，「底部黑边」转到另一侧，
                 // 两组按钮都留在黑边内，不压取景画面、也没有明暗跳变。
                 topControlBar
-                bottomControlBar
+                bottomControlBar(geom)
             }
             .onAppear {
                 level.syncOrientation()
@@ -944,52 +944,99 @@ struct ContentView: View {
             VStack {
                 HStack {
                     Spacer(minLength: 0)
-                    HStack(spacing: 16) {
-                        iconButton(system: flashIcon(), size: 52,
+                    // 参考 iPhone 原生：顶部居中四个纯图标，中心 y≈96pt
+                    HStack(spacing: 8) {
+                        iconButton(system: flashIcon(), size: 48,
                                    active: camera.flashMode != .off) { cycleFlash() }
-                        aspectButton(size: 52)
-                        iconButton(system: "timer", size: 52,
+                        aspectButton(size: 48)
+                        iconButton(system: "timer", size: 48,
                                    active: camera.timerSeconds > 0) { showTimerPicker = true }
-                        iconButton(system: "gearshape", size: 52, active: false) { showOptions = true }
-                        iconButton(system: camera.lastWarnings.isEmpty
-                                        ? "info.circle" : "exclamationmark.triangle.fill",
-                                   size: 52, active: !camera.lastWarnings.isEmpty) { showParameters = true }
+                        iconButton(system: "gearshape", size: 48, active: false) { showOptions = true }
                     }
                     Spacer(minLength: 0)
                 }
-                // 状态栏之下再留 22pt，居中一排，位置对齐 iPhone 原生顶部功能行
-                .padding(.top, max(windowSafeArea().top, 10) + 22)
+                .padding(.top, max(windowSafeArea().top, 10) + 12)
                 Spacer(minLength: 0)
             }
         }
     }
 
-    /// 底部黑边：高频拍摄项（镜头档位、相册、快门、场景入口）。
-    /// 竖屏时贴在屏幕底部黑边；横屏时随窗口转到另一侧，仍在黑边内。
-    private var bottomControlBar: some View {
-        GeometryReader { _ in
-            VStack {
-                Spacer(minLength: 0)
-                VStack(spacing: 6) {
-                    // 镜头档位：与 iPhone 一样居中排在快门上方
-                    HStack(spacing: 26) {
-                        ForEach(LensKey.allCases) { compactLensButton($0, size: 40) }
-                    }
-                    // 快门居中，左侧相册缩略图、右侧场景入口与快门同排
-                    HStack {
-                        thumbnailButton(size: 50)
-                            .frame(width: 76, alignment: .leading)
-                        Spacer(minLength: 0)
-                        sizedShutterButton(84)
-                        Spacer(minLength: 0)
-                        sceneGridButton(size: 50)
-                            .frame(width: 76, alignment: .trailing)
-                    }
-                    .padding(.horizontal, 16)
-                }
-                .padding(.bottom, max(windowSafeArea().bottom, 10))
+    /// 对标 iPhone 原生相机三行布局（位置逐项量测自参考图，428×926pt）：
+    ///  · 变焦档位 `.5 / 1x / 3`：成片区底边上方 42pt，居中（参考图 y≈677pt）；
+    ///  · 快门 84pt 白圆：成片区底边下方 44pt，居中（参考图中心 y≈772pt）；
+    ///    右侧同排放黄圈六点场景入口（参考图中心 x≈368pt）；
+    ///  · 最底行：左相册圆、中间场景切换胶囊、右实时参数圆（参考图中心 y≈869pt）。
+    /// 所有行以 geom.cropRect / 窗口底边定位，横竖屏共用一套树、原地旋转。
+    private func bottomControlBar(_ geom: CameraGeometry) -> some View {
+        GeometryReader { g in
+            let w = g.size.width
+            let h = g.size.height
+            let cropBottom = geom.cropRect.maxY
+            let safeBottom = max(windowSafeArea().bottom, 10)
+
+            HStack(spacing: 22) {
+                ForEach(LensKey.allCases) { compactLensButton($0, size: 46) }
+            }
+            .position(x: w / 2, y: cropBottom - 42)
+
+            sizedShutterButton(84)
+                .position(x: w / 2, y: cropBottom + 44)
+
+            sceneGridButton(size: 46)
+                .position(x: w - 60, y: cropBottom + 48)
+
+            thumbnailButton(size: 46)
+                .position(x: 61, y: h - safeBottom - 23)
+
+            sceneCapsule
+                .position(x: w / 2, y: h - safeBottom - 23)
+
+            iconButton(system: camera.lastWarnings.isEmpty
+                        ? "info.circle" : "exclamationmark.triangle.fill",
+                       size: 46, active: !camera.lastWarnings.isEmpty) { showParameters = true }
+                .position(x: w - 61, y: h - safeBottom - 23)
+        }
+    }
+
+    /// 底部模式胶囊：对标 iPhone「视频 | 照片 | 人像」的位置与形态，
+    /// 中间显示当前场景，左右箭头一键切换场景，点中间打开完整场景列表。
+    private var sceneCapsule: some View {
+        HStack(spacing: 0) {
+            Button { stepScene(-1) } label: {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 46)
+                    .contentShape(Rectangle())
+            }
+            Button { showScenePicker = true } label: {
+                Text(selectedPreset?.name ?? "场景")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.yellow)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(width: 134, height: 36)
+                    .background(Color.white.opacity(0.12), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            Button { stepScene(1) } label: {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 46)
+                    .contentShape(Rectangle())
             }
         }
+        .frame(width: 222, height: 46)
+        .background(Color.black.opacity(0.62), in: Capsule())
+    }
+
+    private func stepScene(_ delta: Int) {
+        let list = presets
+        guard !list.isEmpty else { return }
+        let idx = list.firstIndex { $0.id == selectedID } ?? 0
+        let next = (idx + delta + list.count) % list.count
+        applyScene(list[next])
     }
 
     /// 纯图标圆纽：只有图标会转（跟随窗口），没有文字需要「额外反向旋转」
