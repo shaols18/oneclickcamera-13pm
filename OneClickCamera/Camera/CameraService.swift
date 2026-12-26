@@ -248,11 +248,17 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         previewRotationFrozen = true
     }
 
-    /// 转场结束：按窗口已稳定的真实方向一次性落定，保证归位净角度为 0
+    /// 转场结束：一次性落定预览连接角，保证容器归零时净角度为 0。
+    /// 角度只认 RotationCoordinator 的真值，不猜 UIWindowScene.interfaceOrientation——
+    /// 转场 completion 那一刻窗口方向可能还没翻到新值，猜错会让转回竖屏时画面歪 90°。
     func commitPreviewRotationAfterTransition() {
         previewRotationFrozen = false
-        let angle = rotationAngle(for: interfaceOrientation)
-        applyRotation(preview: angle, capture: angle)
+        if #available(iOS 17.0, *),
+           rotationCoordinator is AVCaptureDevice.RotationCoordinator {
+            handleCoordinatorChange()
+        } else {
+            syncLegacyRotation()
+        }
     }
 
     private static func normalizeAngle(_ a: CGFloat) -> CGFloat {
