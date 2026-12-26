@@ -313,6 +313,10 @@ final class GestureCoordinator {
 final class GestureHost: UIView {
     let coord = GestureCoordinator()
     private weak var previewLayer: AVCaptureVideoPreviewLayer?
+    /// 可点按的成片区（视图坐标）。nil = 整屏可点。
+    /// 非 4:3 时四周是「白拍」的压暗区，点在那里对焦没有意义，
+    /// 原生相机同样只允许在成片区域内点按/长按对焦。
+    var hitArea: CGRect?
 
     init(previewLayer: AVCaptureVideoPreviewLayer) {
         self.previewLayer = previewLayer
@@ -353,8 +357,14 @@ final class GestureHost: UIView {
         return (norm, device)
     }
 
+    /// 点是否落在成片区内。nil 视为不限。
+    private func isInsideHitArea(_ g: UIGestureRecognizer) -> Bool {
+        guard let area = hitArea else { return true }
+        return area.contains(g.location(in: self))
+    }
+
     @objc private func handleSingleTap(_ g: UITapGestureRecognizer) {
-        guard g.state == .ended else { return }
+        guard g.state == .ended, isInsideHitArea(g) else { return }
         let (norm, device) = points(for: g)
         coord.onTap?(norm, device)
     }
@@ -365,7 +375,7 @@ final class GestureHost: UIView {
     }
 
     @objc private func handleLongPress(_ g: UILongPressGestureRecognizer) {
-        guard g.state == .began else { return }
+        guard g.state == .began, isInsideHitArea(g) else { return }
         let (norm, device) = points(for: g)
         coord.onLongPress?(norm, device)
     }
@@ -384,6 +394,8 @@ final class GestureHost: UIView {
 
 struct GestureHostView: UIViewRepresentable {
     let previewLayer: AVCaptureVideoPreviewLayer
+    /// 可点按的成片区（视图坐标）。nil = 整屏可点。
+    var hitArea: CGRect?
     var onTap: ((CGPoint, CGPoint) -> Void)?
     var onDoubleTap: (() -> Void)?
     var onLongPress: ((CGPoint, CGPoint) -> Void)?
@@ -400,6 +412,7 @@ struct GestureHostView: UIViewRepresentable {
     func updateUIView(_ uiView: GestureHost, context: Context) { sync(uiView) }
 
     private func sync(_ v: GestureHost) {
+        v.hitArea = hitArea
         v.coord.onTap = onTap
         v.coord.onDoubleTap = onDoubleTap
         v.coord.onLongPress = onLongPress
@@ -563,21 +576,44 @@ struct VerticalEVSlider: View {
 
 @MainActor
 final class LevelSensor: ObservableObject {
+    /// 相对水平的倾斜角（弧度）。0 = 完全水平。
+    /// 正负表示朝哪边翘，显示时只用绝对值决定偏移量、用符号决定方向。
+    @Published var roll: Double = 0
+    /// 设备是否大致举起（贴桌面时重力主要在 z 轴，此时角度无意义）
+    @Published var isActive = false
+    /// 已配平：|roll| 小于阈值
     @Published var isLevel = false
     @Published var interfaceOrientation: UIInterfaceOrientation = .portrait
     private let motion = CMMotionManager()
 
+    /// 配平阈值：0.6° 内算水平。iPhone 大约也是这个量级，
+    /// 太小会永远不亮，太大则明显歪着也显示水平。
+    private static let levelTolerance = 0.0105
+
     func start() {
         guard motion.isDeviceMotionAvailable else { return }
-        motion.deviceMotionUpdateInterval = 0.1
+        motion.deviceMotionUpdateInterval = 0.05
         motion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
             guard let self = self, let data = data else { return }
             let g = data.gravity
             Task { @MainActor in
+                // 贴桌面时 |g.z| 接近 1、平面分量很小，此时角度不可信
+                let planar = (g.x * g.x + g.y * g.y).squareRoot()
+                self.isActive = planar > 0.25
+                guard self.isActive else {
+                    self.roll = 0
+                    self.isLevel = false
+                    return
+                }
+                // 竖持：水平线是屏幕的横轴 → 倾斜由 g.x 相对 g.y 决定
+                // 横持：屏幕横轴变成机身的纵轴 → 用 g.y 相对 g.x
                 let landscape = self.interfaceOrientation.isLandscape
-                let offAxis = landscape ? g.y : g.x
-                let mainAxis = landscape ? g.x : g.y
-                self.isLevel = abs(offAxis) < 0.035 && abs(mainAxis) > 0.5
+                let cross = landscape ? g.y : g.x
+                let along = landscape ? g.x : g.y
+                // atan2(横向分量, 纵向分量)：纵向为 0 时是 90° 竖拍，不会误判
+                let r = atan2(Double(cross), Double(abs(along)))
+                self.roll = r
+                self.isLevel = abs(r) < Self.levelTolerance
             }
         }
     }
@@ -590,6 +626,7 @@ final class LevelSensor: ObservableObject {
     }
 
     func stop() { motion.stopDeviceMotionUpdates() }
+
 }
 
 // MARK: - 主界面（取景为主，参数按需）
@@ -648,6 +685,8 @@ struct ContentView: View {
 
                 GestureHostView(
                     previewLayer: camera.previewLayer,
+                    // 只在成片区内响应点按/长按：非 4:3 时四周压暗区点了也没有对应成片像素
+                    hitArea: geom.cropHintRect,
                     onTap: { norm, device in
                         zoomHUD = nil
                         if camera.focusLockState == .locked {
@@ -721,12 +760,34 @@ struct ContentView: View {
                     .ignoresSafeArea()
                 }
 
-                // 水平仪：仅横平时短暂出现，居中于屏幕
-                if level.isLevel {
+                // 水平仪（对标 iPhone / 安卓）：一对对比线。
+                //  · 固定的虚线基准线：始终水平、粗细不变，表示「水平在哪里」；
+                //  · 随手机倾斜摆动的实线：|roll| 决定偏移量、符号决定方向；
+                //  · 两者重合时线变黄并加长，表示已配平 —— 比单独一条线好用，
+                //    用户不用猜「现在歪多少」，一眼能看到两条线的夹角在收小。
+                if level.isActive {
+                    let cy = viewSize.height / 2
+
+                    // 基准虚线（不动）
+                    HStack(spacing: 6) {
+                        ForEach(0..<9, id: \.self) { _ in
+                            Rectangle()
+                                .fill(Color.white.opacity(0.35))
+                                .frame(width: 14, height: 1)
+                        }
+                    }
+                    .position(x: viewSize.width / 2, y: cy)
+                    .allowsHitTesting(false)
+
+                    // 倾斜指示线：绕中心旋转 roll，长度按配平状态变化
+                    let deg = level.roll * 180 / .pi
                     Rectangle()
-                        .fill(Color.white.opacity(0.8))
-                        .frame(width: viewSize.width * 0.52, height: 1.5)
-                        .position(x: viewSize.width / 2, y: viewSize.height / 2)
+                        .fill(level.isLevel ? Color.yellow : Color.white.opacity(0.92))
+                        .frame(width: level.isLevel ? viewSize.width * 0.5 : viewSize.width * 0.34,
+                               height: level.isLevel ? 2.5 : 1.6)
+                        .rotationEffect(.degrees(deg))
+                        .position(x: viewSize.width / 2, y: cy)
+                        .shadow(color: .black.opacity(0.35), radius: 1.5)
                         .allowsHitTesting(false)
                 }
 
@@ -813,9 +874,9 @@ struct ContentView: View {
                 flashToast(text)
             }
         }
-        .onReceive(level.$isLevel) { isLevel in
-            if isLevel { flashToast("水平") }
-        }
+        // 水平提示只画那条白线（见 body 中的 isLevel 分支）。
+        // 白线本身已经把「已配平」说清楚了，再弹一个「水平」文字是多余的，
+        // 且文字会在转屏后横过来 —— 按用户要求，能不显示文字就不显示。
         .onChange(of: deepLinkPresetID) { newID in
             guard let id = newID, let p = store?.preset(id: id) else { return }
             applyScene(p)
