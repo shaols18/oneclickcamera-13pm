@@ -653,6 +653,8 @@ struct ContentView: View {
     @State private var pinchBaseZoom: CGFloat = 1.0
     @State private var zoomHUD: CGFloat?
     @State private var zoomHideItem: DispatchWorkItem?
+    /// 拍完自动打开相册（默认关：连拍/多张连拍时跳转会被打断）
+    @State private var autoOpenPhotos = false
     @State private var toastText: String?
     @State private var toastItem: DispatchWorkItem?
 
@@ -867,6 +869,11 @@ struct ContentView: View {
             hasLastRecord = true
             lastRating = nil
             shotCount += 1
+            // 照片已写入系统相册（见 CameraService.saveToPhotos）。
+            // 这里只在用户开启时自动跳过去，且连拍期间不跳——否则每张都打断连拍。
+            if autoOpenPhotos && !camera.isBursting {
+                openPhotos()
+            }
         }
         .onReceive(camera.$statusText) { text in
             if text.contains("失败") || text.contains("不可用") || text.contains("不支持")
@@ -1264,6 +1271,7 @@ struct ContentView: View {
 
                 Section("原生相机手感") {
                     Toggle("九宫格构图线", isOn: $showGrid)
+                    Toggle("拍完自动打开相册", isOn: $autoOpenPhotos)
                     Toggle("显示演唱会场景", isOn: $showOptional)
                     Toggle("音量键快门", isOn: $camera.volumeKeyShutter)
                     Text("音量键快门通过系统音量变化触发，静音模式或接入耳机时可能不响应。")
