@@ -1026,6 +1026,15 @@ struct ContentView: View {
         }
     }
 
+    private func cycleTimer() {
+        if camera.countdown != nil { camera.cancelTimer(); return }
+        switch camera.timerSeconds {
+        case 0: camera.timerSeconds = 3
+        case 3: camera.timerSeconds = 10
+        default: camera.timerSeconds = 0
+        }
+    }
+
 
     private func openPhotos() {
         guard let url = URL(string: "photos-redirect://") else { return }
