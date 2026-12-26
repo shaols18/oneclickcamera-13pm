@@ -5,25 +5,11 @@ import CoreMotion
 
 // MARK: - 预览层容器（v0.9：中心基准坐标 + 转场反向抵消）
 
-/// 裁剪到屏幕边界的外壳，防止转场时放大的对角容器露出屏幕外
+/// 裁剪到屏幕边界的外壳，防止转场时放大的对角容器露出屏幕外。
+/// 黑边与压暗提示放在 spinView 内（与 previewLayer 共享反向旋转），
+/// 这样转场中黑边不会斜着扫过画面。
 final class PreviewClippingView: UIView {
     let spinView: CameraPreviewContainer
-
-    /// 成片区提示（v0.9.6）：非成片区域压暗，对标 iPhone。
-    ///
-    /// 用「压暗」而不是「模糊」：
-    ///  · 模糊要在转场每帧重算 backdrop，GPU 开销明显，转屏本就吃紧；
-    ///  · 压暗是一张纯色层，只靠 even-odd 路径挖洞，帧成本接近 0；
-    ///  · 视觉上原生相机也是压暗，取景仍是清晰画面，只是非成片区更暗。
-    ///
-    /// 关键点：它必须挂在**这一层**（随窗口正转），绝不能放进 spinView
-    /// （那层在转场里反向旋转）。遮罩若跟着反旋，转到中途就会有一道斜边
-    /// 扫过画面 —— 这正是此前必须撤掉四周遮罩的原因。
-    /// 挂在这一层则随屏幕一起转，任何角度都与屏幕的圆角、边界对齐。
-    private let dimView = UIView()
-    private let dimShape = CAShapeLayer()
-    /// 成片区（归一化到 bounds，0...1），nil 表示不显示提示
-    private var cropNormalized: CGRect?
 
     init(previewLayer: AVCaptureVideoPreviewLayer) {
         self.spinView = CameraPreviewContainer(previewLayer: previewLayer)
@@ -31,46 +17,9 @@ final class PreviewClippingView: UIView {
         backgroundColor = .black
         clipsToBounds = true
         addSubview(spinView)
-
-        // 压暗层铺满，用 even-odd 路径把「成片区」挖空，只剩四周被压暗
-        dimView.isUserInteractionEnabled = false
-        dimView.isHidden = true
-        dimView.backgroundColor = UIColor.black.withAlphaComponent(0.5)
-        dimShape.fillRule = .evenOdd
-        dimView.layer.mask = dimShape
-        addSubview(dimView)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    /// - Parameter crop: 成片区在视图坐标系中的矩形；传 nil 关闭提示
-    func setCropHint(_ crop: CGRect?) {
-        guard let c = crop, c.width > 1, c.height > 1, bounds.width > 1, bounds.height > 1 else {
-            cropNormalized = nil
-            dimView.isHidden = true
-            return
-        }
-        cropNormalized = CGRect(x: c.minX / bounds.width, y: c.minY / bounds.height,
-                               width: c.width / bounds.width, height: c.height / bounds.height)
-        dimView.isHidden = false
-        layoutMask()
-    }
-
-    private func layoutMask() {
-        guard let n = cropNormalized else { return }
-        let full = bounds
-        let inner = CGRect(x: n.minX * full.width, y: n.minY * full.height,
-                           width: n.width * full.width, height: n.height * full.height)
-        // 圆角内框，贴近 iPhone 的取景框手感
-        let path = UIBezierPath(roundedRect: full, cornerRadius: 0)
-        path.append(UIBezierPath(roundedRect: inner, cornerRadius: 12))
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        dimView.frame = full
-        dimShape.frame = dimView.bounds
-        dimShape.path = path.cgPath
-        CATransaction.commit()
-    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -79,7 +28,6 @@ final class PreviewClippingView: UIView {
         if !RotationBridge.shared.isTransitioning {
             spinView.setScreenSize(s)
         }
-        layoutMask()
     }
 }
 
@@ -87,11 +35,12 @@ final class CameraPreviewContainer: UIView {
     private let previewLayer: AVCaptureVideoPreviewLayer
     /// previewLayer 尺寸（= CameraGeometry.previewFillRect.size）
     private var targetSize: CGSize = .zero
-    /// 有效画幅尺寸（= CameraGeometry.cropRect.size）。v0.9.6 起不再用于遮罩，
-    /// 只保留给几何转置时与 targetSize 一起互换，避免口径分裂。
+    /// 成片尺寸（= CameraGeometry.cropRect.size）：驱动压暗内框与三分网格
     private var targetCrop: CGSize = .zero
-    /// 有效画幅四周的暗色遮罩，顺序：上、下、左、右
-    private let shadeLayers: [CALayer] = (0..<4).map { _ in CALayer() }
+    /// 画幅外纯黑边（v0.9.7）：even-odd 挖掉完整传感器预览区
+    private let barLayer = CAShapeLayer()
+    /// 非成片区压暗（v0.9.7）：even-odd 挖掉成片区，4:3 时两者重合自动隐藏
+    private let dimLayer = CAShapeLayer()
     /// 三分构图网格。必须与遮罩同处容器内：它标注的是「有效画幅」，
     /// 而画幅在转场中是静止的，若留在 SwiftUI 层就会随屏幕正转而错位。
     private let gridLayer = CAShapeLayer()
@@ -116,19 +65,16 @@ final class CameraPreviewContainer: UIView {
         previewLayer.videoGravity = .resizeAspectFill
         layer.addSublayer(previewLayer)
 
-        // 遮罩必须放在容器内部，与 previewLayer 同处一个坐标系：
-        // 转场时容器整体反向旋转，遮罩与画面一起保持世界坐标静止，两者严格对齐。
-        // 若把遮罩留在 SwiftUI 层（AspectMask），它会跟着屏幕正转，
-        // 而画面在反旋——旋转途中就会有一道斜的黑边扫过画面中央，
-        // 这正是用户看到的「上下打开 / 左右打开」的另一半。
-        // v0.9.6：取消四周暗色遮罩。
-        // 取景改为铺满整屏（previewFillRect），屏幕上不再有「内接画幅框外的暗边」，
-        // 转屏时也就没有遮罩随容器反向旋转、中途露出一道斜边的问题。
-        for s in shadeLayers {
-            s.backgroundColor = UIColor.clear.cgColor
-            s.isHidden = true
-            layer.addSublayer(s)
-        }
+        // 黑边与压暗提示必须和 previewLayer 同处这一层（共享反向旋转）：
+        // 若留在 SwiftUI 层，转场时它会随窗口正转而画面在反旋，
+        // 一道斜黑边会扫过画面，就是用户说的「闪动」。
+        barLayer.fillColor = UIColor.black.cgColor
+        barLayer.fillRule = .evenOdd
+        layer.addSublayer(barLayer)
+
+        dimLayer.fillColor = UIColor.black.withAlphaComponent(0.42).cgColor
+        dimLayer.fillRule = .evenOdd
+        layer.addSublayer(dimLayer)
 
         gridLayer.fillColor = nil
         gridLayer.strokeColor = UIColor.white.withAlphaComponent(0.26).cgColor
@@ -197,26 +143,41 @@ final class CameraPreviewContainer: UIView {
         let f = CGRect(x: -s.width / 2, y: -s.height / 2, width: s.width, height: s.height)
         if previewLayer.frame != f { previewLayer.frame = f }
 
-        // 遮罩已停用（v0.9.6），显式清零，避免历史 frame 残留在屏幕上
-        for sh in shadeLayers { sh.frame = .zero }
+        // 画幅外纯黑边：整个对角正方形挖掉传感器预览区。
+        // 覆盖到可见区之外，转到任意角度都不会漏出背景色。
+        let big = CGRect(x: -half, y: -half, width: half * 2, height: half * 2)
+        let barPath = UIBezierPath(rect: big)
+        barPath.append(UIBezierPath(rect: f))
+        barLayer.frame = big
+        barLayer.path = barPath.cgPath
 
-        // 三分构图网格铺在**可见屏幕**上（而非内接画幅），
-        // 取景既然撑满整屏，网格也就按整屏等分才符合视觉直觉。
-        // 网格尺寸沿用可见画幅，保证转屏后仍与屏幕边界对齐。
-        let gs = (normalSize.width > 1 && normalSize.height > 1) ? normalSize : s
+        // 预览区内、成片区外的压暗（16:9 / 1:1 生效；4:3 两者重合不画）
+        let cr = CGRect(x: -c.width / 2, y: -c.height / 2, width: c.width, height: c.height)
+        if c.width < s.width - 1 || c.height < s.height - 1 {
+            let dp = UIBezierPath(rect: f)
+            dp.append(UIBezierPath(roundedRect: cr, cornerRadius: 12))
+            dimLayer.frame = big
+            dimLayer.path = dp.cgPath
+            dimLayer.isHidden = false
+        } else {
+            dimLayer.path = nil
+            dimLayer.isHidden = true
+        }
+
+        // 三分构图网格标注成片区（最终照片），与压暗内框一致
         if !gridLayer.isHidden {
-            let gw = gs.width / 2, gh = gs.height / 2
+            let gw = c.width / 2, gh = c.height / 2
             let p = UIBezierPath()
             for i in 1..<3 {
-                let x = -gw + gs.width * CGFloat(i) / 3
+                let x = -gw + c.width * CGFloat(i) / 3
                 p.move(to: CGPoint(x: x, y: -gh))
                 p.addLine(to: CGPoint(x: x, y: gh))
-                let y = -gh + gs.height * CGFloat(i) / 3
+                let y = -gh + c.height * CGFloat(i) / 3
                 p.move(to: CGPoint(x: -gw, y: y))
                 p.addLine(to: CGPoint(x: gw, y: y))
             }
             gridLayer.path = p.cgPath
-            gridLayer.frame = CGRect(x: -half, y: -half, width: half * 2, height: half * 2)
+            gridLayer.frame = big
         }
 
         CATransaction.commit()
@@ -236,11 +197,11 @@ final class CameraPreviewContainer: UIView {
     /// 转场落定：transform 归零、画面尺寸转置、连接角切换必须在同一帧同一事务完成，
     /// 净旋转变化为 0，画面才不跳。
     ///
-    /// 为什么尺寸可以直接转置：取景层按**传感器比例** aspectFill 屏幕
-    /// （v0.9.6），传感器在竖持是 3:4、横持是 4:3，两者互为倒数，
-    /// 对同一块屏幕做 aspectFill 得到的矩形恰好是原宽高互换。
+    /// 为什么尺寸可以直接转置：取景层按**传感器比例**内接于屏幕
+    /// （v0.9.7），传感器在竖持是 3:4、横持是 4:3，两者互为倒数，
+    /// 对同一块屏幕做 fit 得到的矩形恰好是原宽高互换。
     /// 已逐项验算（428×926 屏幕）：
-    ///   竖持 t = 3/4 → 694.5×926；横持 t = 4/3 → 926×694.5
+    ///   竖持 t = 3/4 → 428×570.67；横持 t = 4/3 → 570.67×428
     /// 转置后视频按 resizeAspectFill 铺进新矩形时，视频比例与新矩形比例一致，
     /// **缩放系数保持 1**，所以画面不会放大或缩小，只是换了一个朝向的裁切窗口。
     ///
@@ -284,7 +245,6 @@ struct PreviewView: UIViewRepresentable {
         v.spinView.onWindowAttach = onWindowAttach
         v.spinView.showsGrid = showsGrid
         v.spinView.update(size: geometry.previewFillRect.size, crop: geometry.cropRect.size)
-        v.setCropHint(geometry.cropHintRect)
         RotationBridge.shared.previewContainer = v.spinView
         return v
     }
@@ -293,7 +253,6 @@ struct PreviewView: UIViewRepresentable {
         uiView.spinView.onWindowAttach = onWindowAttach
         uiView.spinView.showsGrid = showsGrid
         uiView.spinView.update(size: geometry.previewFillRect.size, crop: geometry.cropRect.size)
-        uiView.setCropHint(geometry.cropHintRect)
         RotationBridge.shared.previewContainer = uiView.spinView
     }
 }
@@ -650,6 +609,7 @@ struct ContentView: View {
     @State private var showOptions = false
     @State private var showParameters = false
     @State private var showAspectPicker = false
+    @State private var showTimerPicker = false
     @State private var pinchBaseZoom: CGFloat = 1.0
     @State private var zoomHUD: CGFloat?
     @State private var zoomHideItem: DispatchWorkItem?
@@ -713,16 +673,6 @@ struct ContentView: View {
                 )
                 .ignoresSafeArea()
 
-                // 底部渐变压暗控件区。
-                // v0.9.5：不再按横竖屏切换成「右侧渐变」——控件布局只有一套，
-                // 渐变也必须只有一套，否则转屏瞬间明暗跳变就是用户看到的「闪动」。
-                LinearGradient(colors: [.clear, .black.opacity(0.72)],
-                               startPoint: .top, endPoint: .bottom)
-                    .frame(height: 220)
-                    .frame(maxHeight: .infinity, alignment: .bottom)
-                    .allowsHitTesting(false)
-                    .ignoresSafeArea()
-
                 // 网格与画幅遮罩都在预览容器内部绘制（见 CameraPreviewContainer），
                 // 它们标注的是「静止的画面」，必须与画面同处一个坐标系，
                 // 否则转场时会随屏幕正转而与画面错位，正是「打开」感的一半来源。
@@ -732,8 +682,8 @@ struct ContentView: View {
                     GeometryReader { _ in
                         let w = viewSize.width
                         let h = viewSize.height
-                        // 取景已铺满整屏，滑条按整屏边界约束（cropRect 只用于成片裁切）
-                        let c = CGRect(origin: .zero, size: viewSize)
+                        // 对焦只允许在成片区内，滑条也约束在成片区内
+                        let c = geom.cropRect
                         let x = pt.x * w
                         let y = pt.y * h
 
@@ -785,7 +735,7 @@ struct ContentView: View {
                     let deg = level.roll * 180 / .pi
                     Rectangle()
                         .fill(level.isLevel ? Color.yellow : Color.white.opacity(0.92))
-                        .frame(width: level.isLevel ? viewSize.width * 0.5 : viewSize.width * 0.34,
+                        .frame(width: level.isLevel ? geom.cropRect.width * 0.5 : geom.cropRect.width * 0.34,
                                height: level.isLevel ? 2.5 : 1.6)
                         .rotationEffect(.degrees(deg))
                         .position(x: viewSize.width / 2, y: cy)
@@ -820,14 +770,12 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
 
-                // v0.9.5：横竖屏共用同一套底部控件。
-                // 系统转屏时会把整个窗口（连同 SwiftUI 坐标系）一起旋转动画，
-                // 单一布局会跟着一起转：按键相对机身的位置不变、图标随之转 90°，
-                // 这就是 iPhone / 三星原生相机的「原地旋转」。此前按 isLandscape
-                // 在「底部三段」和「右侧一列」之间整体换树，换树没有过渡动画，
-                // 且换树时刻由相机方向状态决定、与窗口旋转动画不同步，于是
-                // 按键整组跳到另一侧、边缘明暗同时跳变（闪动）。
-                controlColumn
+                // v0.9.7：控件锚定在窗口上下两条边（即黑边），横竖屏共用同一套树。
+                // 转屏时窗口连同这两组按钮整体旋转，按键相对机身原地转 90°、不位移；
+                // 竖屏时的「顶部黑边」自然转到横屏的一侧，「底部黑边」转到另一侧，
+                // 两组按钮都留在黑边内，不压取景画面、也没有明暗跳变。
+                topControlBar
+                bottomControlBar
             }
             .onAppear {
                 level.syncOrientation()
@@ -842,6 +790,12 @@ struct ContentView: View {
         .sheet(isPresented: $showScenePicker) { scenePicker }
         .sheet(isPresented: $showOptions) { optionsSheet }
         .sheet(isPresented: $showParameters) { parametersSheet }
+        .confirmationDialog("定时拍摄", isPresented: $showTimerPicker, titleVisibility: .visible) {
+            Button("关闭") { camera.timerSeconds = 0 }
+            Button("3 秒") { camera.timerSeconds = 3 }
+            Button("10 秒") { camera.timerSeconds = 10 }
+            Button("取消", role: .cancel) {}
+        }
         .confirmationDialog("照片比例", isPresented: $showAspectPicker, titleVisibility: .visible) {
             Button("4:3（原生画幅）") { camera.aspectRatio = .fourThree }
             Button("16:9（宽屏）") { camera.aspectRatio = .sixteenNine }
@@ -929,83 +883,54 @@ struct ContentView: View {
 
     private var shutterButton: some View { sizedShutterButton(84) }
 
-    // MARK: - 控件（横竖屏共用同一套，全部随窗口一起旋转）
+    // MARK: - 控件（横竖屏共用两套锚边，随窗口一起原地旋转）
 
-    /// 功能键一列，竖排在窗口的「右边」，随窗口整体旋转。
-    ///
-    /// 为什么是右边一列而不是底部三行：
-    ///  · iPhone / 三星原生相机在横屏时功能键就是右侧竖列，单手握持时拇指正好够到；
-    ///  · 竖列只占一条窄边，把中间整块留给取景，画面里可看的面积最大化；
-    ///  · 转屏时窗口连同这一列一起转，按键相对机身的位置不变（原地旋转、不位移），
-    ///    竖屏时它在机身右侧，横屏时它在机身上方一侧，始终是同一条窄边。
-    ///
-    /// 为什么按键只有图标、不带中文：
-    /// 文字会在转屏后横过来（「不需要转的东西在转」），原生相机全部用纯图标，
-    /// 靠图标本身表达含义，状态用颜色区分。这里照做。
-    ///
-    /// 右侧间距取 max(安全区, 14)：横屏时右侧正是刘海/灵动岛那一侧，
-    /// 44pt 的圆纽放在 14pt 安全区之外即可完整落在可视区。
-    private var controlColumn: some View {
+    /// 顶部黑边：低频设置项（闪光、比例、定时、设置、参数）。
+    /// 竖屏时横排贴在屏幕顶部黑边；横屏时随窗口转到一侧，变成竖排一列，
+    /// 始终落在 177pt 宽的黑边内，不压在取景画面上。
+    private var topControlBar: some View {
         GeometryReader { g in
-            let short = g.size.height < 620
-            let bottomInset = max(g.safeAreaInsets.bottom, 14)
-            let sideInset = max(max(g.safeAreaInsets.trailing, g.safeAreaInsets.leading), 14)
-            let dim: CGFloat = short ? 38 : 44
-            let gap: CGFloat = short ? 6 : 10
-            HStack(spacing: 8) {
-                Spacer(minLength: 0)
-                if short {
-                    // 横屏高度只有 ~428pt，一列放不下 8 个 44pt 圆纽（需约 636pt），
-                    // 会溢出到屏幕外。改为两列：右列是拍摄动作，左列是设置与焦段。
-                    VStack(spacing: gap) {
-                        ForEach(LensKey.allCases) { compactLensButton($0, size: dim - 4) }
-                        iconButton(system: flashIcon(), size: dim,
-                                   active: camera.flashMode != .off) { cycleFlash() }
-                        iconButton(system: "timer", size: dim,
-                                   active: camera.timerSeconds > 0) { cycleTimer() }
-                        aspectButton(size: dim)
-                        iconButton(system: "gearshape", size: dim, active: false) { showOptions = true }
-                    }
-                    .frame(maxHeight: .infinity, alignment: .center)
-
-                    VStack(spacing: gap) {
-                        sizedShutterButton(short ? 68 : 84)
-                        sceneGridButton(size: dim + 6)
-                        thumbnailButton(size: dim + 6)
-                        iconButton(system: camera.lastWarnings.isEmpty
-                                        ? "info.circle" : "exclamationmark.triangle.fill",
-                                   size: dim, active: !camera.lastWarnings.isEmpty) { showParameters = true }
-                    }
-                    .frame(maxHeight: .infinity, alignment: .center)
-                } else {
-                    // 竖屏高度充裕：单列上下排列，低频设置在上、拍摄动作在下。
-                    VStack(spacing: gap) {
-                        iconButton(system: flashIcon(), size: dim,
-                                   active: camera.flashMode != .off) { cycleFlash() }
-                        iconButton(system: "timer", size: dim,
-                                   active: camera.timerSeconds > 0) { cycleTimer() }
-                        aspectButton(size: dim)
-                        iconButton(system: "gearshape", size: dim, active: false) { showOptions = true }
-                        iconButton(system: camera.lastWarnings.isEmpty
-                                        ? "info.circle" : "exclamationmark.triangle.fill",
-                                   size: dim, active: !camera.lastWarnings.isEmpty) { showParameters = true }
-
-                        Rectangle()
-                            .fill(Color.white.opacity(0.18))
-                            .frame(width: 22, height: 1)
-                            .padding(.vertical, 2)
-
-                        ForEach(LensKey.allCases) { compactLensButton($0, size: dim - 4) }
-
-                        sizedShutterButton(84)
-                        sceneGridButton(size: dim + 6)
-                        thumbnailButton(size: dim + 6)
-                    }
-                    .frame(maxHeight: .infinity, alignment: .center)
+            VStack {
+                HStack(spacing: 10) {
+                    iconButton(system: flashIcon(), size: 40,
+                               active: camera.flashMode != .off) { cycleFlash() }
+                    aspectButton(size: 40)
+                    iconButton(system: "timer", size: 40,
+                               active: camera.timerSeconds > 0) { showTimerPicker = true }
+                    iconButton(system: "gearshape", size: 40, active: false) { showOptions = true }
+                    iconButton(system: camera.lastWarnings.isEmpty
+                                    ? "info.circle" : "exclamationmark.triangle.fill",
+                               size: 40, active: !camera.lastWarnings.isEmpty) { showParameters = true }
                 }
+                .padding(.top, max(g.safeAreaInsets.top, 10))
+                Spacer(minLength: 0)
             }
-            .padding(.vertical, bottomInset)
-            .padding(.trailing, sideInset)
+        }
+    }
+
+    /// 底部黑边：高频拍摄项（镜头档位、相册、快门、场景入口）。
+    /// 竖屏时贴在屏幕底部黑边；横屏时随窗口转到另一侧，仍在黑边内。
+    private var bottomControlBar: some View {
+        GeometryReader { g in
+            VStack {
+                Spacer(minLength: 0)
+                VStack(spacing: 8) {
+                    HStack(spacing: 12) {
+                        ForEach(LensKey.allCases) { compactLensButton($0, size: 34) }
+                    }
+                    HStack {
+                        thumbnailButton(size: 44)
+                            .frame(width: 70, alignment: .leading)
+                        Spacer(minLength: 0)
+                        sizedShutterButton(72)
+                        Spacer(minLength: 0)
+                        sceneGridButton(size: 44)
+                            .frame(width: 70, alignment: .trailing)
+                    }
+                    .padding(.horizontal, 18)
+                }
+                .padding(.bottom, max(g.safeAreaInsets.bottom, 10))
+            }
         }
     }
 
@@ -1116,14 +1041,6 @@ struct ContentView: View {
         }
     }
 
-    private func cycleTimer() {
-        if camera.countdown != nil { camera.cancelTimer(); return }
-        switch camera.timerSeconds {
-        case 0: camera.timerSeconds = 3
-        case 3: camera.timerSeconds = 10
-        default: camera.timerSeconds = 0
-        }
-    }
 
 
     private func openPhotos() {
