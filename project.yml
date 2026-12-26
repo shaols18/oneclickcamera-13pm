@@ -36,8 +36,8 @@ targets:
       path: OneClickCamera/Info.plist
       properties:
         CFBundleDisplayName: 一键拍照 13PM
-        CFBundleShortVersionString: "0.11.1"
-        CFBundleVersion: "112"
+        CFBundleShortVersionString: "0.11.2"
+        CFBundleVersion: "113"
         # v0.11.0 去头：相机启动即隐藏状态栏，与 iPhone 原生相机一致
         UIStatusBarHidden: true
         UIViewControllerBasedStatusBarAppearance: false

@@ -48,15 +48,17 @@ final class CameraPreviewContainer: UIView {
     /// 而画幅在转场中是静止的，若留在 SwiftUI 层就会随屏幕正转而错位。
     private let gridLayer = CAShapeLayer()
     private var normalSize: CGSize = .zero
-    /// 转场进行中：冻结一切几何，避免与反旋叠加产生「打开」动作
+    /// 转场进行中：冻结几何 + 两层预览铺满全屏、压暗/网格临时隐藏
     private var geometryFrozen = false
+    private var transitionActive = false
     /// 是否显示构图网格（由 SwiftUI 侧注入）
     var showsGrid: Bool = true {
         didSet {
             guard showsGrid != oldValue else { return }
-            gridLayer.isHidden = !showsGrid
+            // 转场期间保持隐藏，避免斜着扫过画面
+            if !transitionActive { gridLayer.isHidden = !showsGrid }
             // 从隐藏切回显示时 path 可能已过期（隐藏期间没有重算），补一次
-            if showsGrid { updateLayerFrames() }
+            if showsGrid && !transitionActive { updateLayerFrames() }
         }
     }
     var onWindowAttach: (() -> Void)?
@@ -132,6 +134,8 @@ final class CameraPreviewContainer: UIView {
     }
 
     private func updateLayerFrames() {
+        // 转场期间两层预览均全屏铺满、压暗/网格隐藏，不接受任何中间态几何
+        guard !transitionActive else { return }
         // 容器本身是对角线正方形（边长远大于屏幕），绝不能拿 bounds.size 当画面尺寸，
         // 否则 previewLayer 会被铺成正方形、比例全错。几何未就绪时直接不动。
         guard targetSize.width > 1, targetSize.height > 1 else { return }
@@ -205,16 +209,35 @@ final class CameraPreviewContainer: UIView {
         CATransaction.commit()
     }
 
-    /// 转场开始：只冻结几何，不做任何反旋。
-    /// 容器自启动起就是对角线正方形，随系统窗口 transform 连续旋转期间始终盖满全屏。
+    /// 转场开始：两层预览同时铺满整个容器并隐藏压暗/九宫格。
+    ///
+    /// 这是消除「转场切片」的关键：过去 previewLayer 只有 428×571 的传感器区，
+    /// 其余部分被 barLayer 压暗，转场时这块亮竖条连同斜黑边扫过屏幕。
+    /// 两层预览同源、同连接角、同 resizeAspectFill，铺满后完全重合，
+    /// 于是整个转场过程中是一整幅连续画面，相对世界稳定不动。
     func beginCounterRotation() {
         geometryFrozen = true
+        transitionActive = true
+        let s = (normalSize.width > 1 && normalSize.height > 1)
+            ? normalSize
+            : CGSize(width: targetSize.width, height: targetSize.height)
+        // 两层同 frame 完全重合：整幅画面与 backdropLayer 原本的全屏铺满比例一致，
+        // 且随窗口 transform 旋转时始终盖满插值中的窗口，不漏底、无斜黑边。
+        let full = CGRect(x: -s.width / 2, y: -s.height / 2, width: s.width, height: s.height)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        previewLayer.frame = full
+        backdropLayer.frame = full
+        barLayer.isHidden = true
+        dimLayer.isHidden = true
+        gridLayer.isHidden = true
+        CATransaction.commit()
     }
 
-    /// 转场落定：几何转置与连接角切换在同一帧同一事务完成，与系统窗口
-    /// transform 归零严格抵消（窗口旋转 -delta + 连接角变化 +delta = 0），
-    /// 画面不跳。v0.10.4 曾额外施加 -delta 反旋再在本帧归零，
-    /// 等于把 90° 压到最后一帧一次性甩出，正是「一抖」的根因，本版已彻底移除。
+    /// 转场落定：恢复画幅压暗与九宫格，几何转置与连接角切换在同一帧同一事务完成，
+    /// 与系统窗口 transform 归零严格抵消（窗口旋转 -delta + 连接角变化 +delta = 0），
+    /// 画面不跳。
     ///
     /// 尺寸可以直接转置：竖屏 4:3 为 428×570.67、横屏为 570.67×428，互为转置，
     /// resizeAspectFill 的缩放系数保持 1，只有裁切窗口换了朝向。
@@ -222,6 +245,7 @@ final class CameraPreviewContainer: UIView {
     func finishCounterRotation(quarterTurn: Bool) {
         if let s = superview?.bounds.size, s.width > 1, s.height > 1 { normalSize = s }
         geometryFrozen = false
+        transitionActive = false
 
         if quarterTurn, targetSize.width > 1, targetSize.height > 1 {
             targetSize = CGSize(width: targetSize.height, height: targetSize.width)
@@ -230,6 +254,8 @@ final class CameraPreviewContainer: UIView {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        barLayer.isHidden = false
+        gridLayer.isHidden = !showsGrid
         // 容器全程不施加 transform，随系统窗口一起连续旋转
         // 容器始终是对角线正方形：横竖屏的 hypot 相同，尺寸前后完全一致，无 resize
         applyCenterBasedSize(boundsSize(for: normalSize))
@@ -890,6 +916,7 @@ struct ContentView: View {
         .accessibilityLabel("打开相册")
     }
 
+    /// 已停用（v0.11.2）：与底部场景切换胶囊功能重复，保留实现备将来扩展用。
     private func sceneGridButton(size: CGFloat) -> some View {
         // 对标原生相机右侧「更多」圆纽：黄圈 + 六个白点，不用文字解释
         Button { showScenePicker = true } label: {
@@ -942,6 +969,8 @@ struct ContentView: View {
         .frame(width: p.width, height: p.height)
         .rotationEffect(.radians(rotationBridge.controlAngle))
         .position(x: viewSize.width / 2, y: viewSize.height / 2)
+        // 落定帧的补偿角必须与窗口 transform 归零同帧生效，禁掉 SwiftUI 隐式动画
+        .transaction { $0.animation = nil }
     }
 
     /// 顶部黑边：低频设置项（闪光、比例、定时、设置）。
@@ -988,9 +1017,6 @@ struct ContentView: View {
 
             sizedShutterButton(84)
                 .position(x: w / 2, y: h - 154)
-
-            sceneGridButton(size: 46)
-                .position(x: w - 60, y: h - 150)
 
             thumbnailButton(size: 46)
                 .position(x: 61, y: h - safeBottom - 23)
