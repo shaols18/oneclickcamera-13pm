@@ -43,7 +43,7 @@ final class PreviewClippingView: UIView {
         overlay.setBaseSizes(preview: preview, crop: crop)
     }
 
-    /// 由 RotationBridge 每帧直调：只设 spinView.transform（+phi，世界补偿）。
+    /// 由 RotationBridge 每帧直调：只设 spinView.transform（-phi，画面逆时针补偿，世界正立）。
     /// 覆盖层随偏离整档的角度连续淡出/淡入（约 17° 内淡入），
     /// 帧缓冲内成片区恒为居中矩形（不转置），既不斜转、也无末帧硬跳。
     func applyRotation(angle: CGFloat) {

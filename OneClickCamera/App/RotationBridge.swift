@@ -5,10 +5,11 @@ import CoreMotion
 
 /// v0.11.5 旋转架构：窗口锁定竖屏 + CoreMotion 单角实时跟手自驱。
 ///
-/// 角度符号（v0.11.5 修正，之前预览与图标用了同一个符号，导致横屏时世界朝错误方向转）：
+/// 角度符号（v0.11.6 定案，纠正 v0.11.5 的误改）：
 ///   · phi = 机身顺时针重力角（竖持 0，顺时针横持 +π/2）；
-///   · 预览容器 / 旋转容器 transform = +phi：抵消画面相对机身的逆时针偏转，世界稳定不动；
-///   · 顶部图标 / 变焦档位宿主 transform = -phi：转成世界正立（90° 横躺可读）；
+///   · 预览画面固定在机身坐标系里（随手机一起转），要让世界相对用户正立，
+///     帧缓冲里必须逆时针转 -phi —— 预览容器 / 旋转容器 / 顶部图标 / 变焦档位
+///     全部 transform = -phi（与 v0.11.3/0.11.4 一致，用户已确认图标方向正确）；
 ///   · 变焦档位行随 |sin phi| 沿机身纵向让位，旋转后与快门保持恒定 30pt 间距，不压快门；
 ///   · 预览连接角恒定 90°、全程零切换；
 ///   · 九宫格 / 压暗由固定覆盖层绘制，帧缓冲内成片区恒为居中矩形（不转置），
@@ -172,17 +173,18 @@ final class RotationBridge: ObservableObject {
     // MARK: - 应用变换（纯 UIKit，无 SwiftUI 重绘）
 
     private func applyDisplayAngle() {
-        let previewAngle = CGFloat(displayAngle)   // 世界补偿：顺时针 +phi
-        let hostAngle = CGFloat(-displayAngle)     // 控件/图标：转成世界正立 -phi
+        // 画面固定在机身坐标系，随机身一起转；帧缓冲里统一逆时针转 -phi，
+        // 世界相对用户正立、顶部图标 / 变焦档位横躺可读。
+        let angle = CGFloat(-displayAngle)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        previewContainer?.transform = CGAffineTransform(rotationAngle: previewAngle)
-        clippingView?.applyRotation(angle: previewAngle)
+        previewContainer?.transform = CGAffineTransform(rotationAngle: angle)
+        clippingView?.applyRotation(angle: angle)
         for box in rotatingHosts {
-            box.view?.transform = CGAffineTransform(rotationAngle: hostAngle)
+            box.view?.transform = CGAffineTransform(rotationAngle: angle)
         }
         if let z = zoomHost {
-            z.transform = CGAffineTransform(rotationAngle: hostAngle)
+            z.transform = CGAffineTransform(rotationAngle: angle)
             z.center = CGPoint(x: zoomBaseCenter.x, y: zoomBaseCenter.y - zoomSlide())
         }
         CATransaction.commit()
