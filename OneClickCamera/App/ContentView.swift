@@ -11,8 +11,9 @@ import CoreMotion
 final class PreviewClippingView: UIView {
     let spinView: CameraPreviewContainer
 
-    init(previewLayer: AVCaptureVideoPreviewLayer) {
-        self.spinView = CameraPreviewContainer(previewLayer: previewLayer)
+    init(previewLayer: AVCaptureVideoPreviewLayer, backdropLayer: AVCaptureVideoPreviewLayer) {
+        self.spinView = CameraPreviewContainer(previewLayer: previewLayer,
+                                               backdropLayer: backdropLayer)
         super.init(frame: .zero)
         backgroundColor = .black
         clipsToBounds = true
@@ -33,11 +34,13 @@ final class PreviewClippingView: UIView {
 
 final class CameraPreviewContainer: UIView {
     private let previewLayer: AVCaptureVideoPreviewLayer
+    private let backdropLayer: AVCaptureVideoPreviewLayer
     /// previewLayer 尺寸（= CameraGeometry.previewFillRect.size）
     private var targetSize: CGSize = .zero
     /// 成片尺寸（= CameraGeometry.cropRect.size）：驱动压暗内框与三分网格
     private var targetCrop: CGSize = .zero
-    /// 画幅外纯黑边（v0.9.7）：even-odd 挖掉完整传感器预览区
+    /// 画幅外压暗遮罩（v0.10.0）：盖在铺满屏的 backdropLayer 上、挖掉完整传感器预览区，
+    /// 于是 4:3 的上下（横屏左右）非成片区是「压暗的真实画面」，不是死黑。
     private let barLayer = CAShapeLayer()
     /// 非成片区压暗（v0.9.7）：even-odd 挖掉成片区，4:3 时两者重合自动隐藏
     private let dimLayer = CAShapeLayer()
@@ -58,27 +61,31 @@ final class CameraPreviewContainer: UIView {
     }
     var onWindowAttach: (() -> Void)?
 
-    init(previewLayer: AVCaptureVideoPreviewLayer) {
+    init(previewLayer: AVCaptureVideoPreviewLayer, backdropLayer: AVCaptureVideoPreviewLayer) {
         self.previewLayer = previewLayer
+        self.backdropLayer = backdropLayer
         super.init(frame: .zero)
         backgroundColor = .black
+        backdropLayer.videoGravity = .resizeAspectFill
         previewLayer.videoGravity = .resizeAspectFill
-        layer.addSublayer(previewLayer)
+        layer.addSublayer(backdropLayer)
 
-        // 黑边与压暗提示必须和 previewLayer 同处这一层（共享反向旋转）：
+        // 所有压暗/网格与两层预览同处此容器（共享反向旋转）：
         // 若留在 SwiftUI 层，转场时它会随窗口正转而画面在反旋，
         // 一道斜黑边会扫过画面，就是用户说的「闪动」。
-        barLayer.fillColor = UIColor.black.cgColor
+        barLayer.fillColor = UIColor.black.withAlphaComponent(0.58).cgColor
         barLayer.fillRule = .evenOdd
         layer.addSublayer(barLayer)
+
+        layer.addSublayer(previewLayer)
 
         dimLayer.fillColor = UIColor.black.withAlphaComponent(0.42).cgColor
         dimLayer.fillRule = .evenOdd
         layer.addSublayer(dimLayer)
 
         gridLayer.fillColor = nil
-        gridLayer.strokeColor = UIColor.white.withAlphaComponent(0.26).cgColor
-        gridLayer.lineWidth = 0.7
+        gridLayer.strokeColor = UIColor.white.withAlphaComponent(0.45).cgColor
+        gridLayer.lineWidth = 0.8
         layer.addSublayer(gridLayer)
     }
 
@@ -143,7 +150,13 @@ final class CameraPreviewContainer: UIView {
         let f = CGRect(x: -s.width / 2, y: -s.height / 2, width: s.width, height: s.height)
         if previewLayer.frame != f { previewLayer.frame = f }
 
-        // 画幅外纯黑边：整个对角正方形挖掉传感器预览区。
+        // 铺满屏幕的背景预览（中心基准坐标）：提供画幅外被压暗的真实画面
+        let screenSize = (normalSize.width > 1 && normalSize.height > 1) ? normalSize : s
+        let scr = CGRect(x: -screenSize.width / 2, y: -screenSize.height / 2,
+                         width: screenSize.width, height: screenSize.height)
+        if backdropLayer.frame != scr { backdropLayer.frame = scr }
+
+        // 画幅外压暗：整个对角正方形挖掉传感器预览区。
         // 覆盖到可见区之外，转到任意角度都不会漏出背景色。
         //
         // 关键：容器 bounds 以中心为原点（origin = -half），所以 CAShapeLayer 必须
@@ -246,12 +259,13 @@ final class CameraPreviewContainer: UIView {
 
 struct PreviewView: UIViewRepresentable {
     let layer: AVCaptureVideoPreviewLayer
+    let backdropLayer: AVCaptureVideoPreviewLayer
     let geometry: CameraGeometry
     var showsGrid: Bool = true
     var onWindowAttach: (() -> Void)?
 
     func makeUIView(context: Context) -> PreviewClippingView {
-        let v = PreviewClippingView(previewLayer: layer)
+        let v = PreviewClippingView(previewLayer: layer, backdropLayer: backdropLayer)
         v.spinView.onWindowAttach = onWindowAttach
         v.spinView.showsGrid = showsGrid
         v.spinView.update(size: geometry.previewFillRect.size, crop: geometry.cropRect.size)
@@ -651,7 +665,8 @@ struct ContentView: View {
                     .frame(width: 1, height: 1)
                     .allowsHitTesting(false)
 
-                PreviewView(layer: camera.previewLayer, geometry: geom, showsGrid: showGrid,
+                PreviewView(layer: camera.previewLayer, backdropLayer: camera.backdropLayer,
+                            geometry: geom, showsGrid: showGrid,
                             onWindowAttach: { camera.attachRotationObserver() })
                     .ignoresSafeArea()
 
@@ -881,12 +896,26 @@ struct ContentView: View {
     }
 
     private func sceneGridButton(size: CGFloat) -> some View {
+        // 对标原生相机右侧「更多」圆纽：黄圈 + 六个白点，不用文字解释
         Button { showScenePicker = true } label: {
-            Image(systemName: "square.grid.2x2.fill")
-                .font(.system(size: size * 0.42))
-                .foregroundStyle(.white)
-                .frame(width: size, height: size)
-                .background(.black.opacity(0.4), in: Circle())
+            ZStack {
+                Circle()
+                    .stroke(Color.yellow, lineWidth: 1.8)
+                    .frame(width: size, height: size)
+                VStack(spacing: size * 0.10) {
+                    ForEach(0..<2, id: \.self) { _ in
+                        HStack(spacing: size * 0.12) {
+                            ForEach(0..<3, id: \.self) { _ in
+                                Circle()
+                                    .fill(Color.white)
+                                    .frame(width: size * 0.10, height: size * 0.10)
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(width: size, height: size)
+            .contentShape(Circle())
         }
         .accessibilityLabel("场景列表")
     }
@@ -913,18 +942,22 @@ struct ContentView: View {
     private var topControlBar: some View {
         GeometryReader { _ in
             VStack {
-                HStack(spacing: 18) {
-                    iconButton(system: flashIcon(), size: 52,
-                               active: camera.flashMode != .off) { cycleFlash() }
-                    aspectButton(size: 52)
-                    iconButton(system: "timer", size: 52,
-                               active: camera.timerSeconds > 0) { showTimerPicker = true }
-                    iconButton(system: "gearshape", size: 52, active: false) { showOptions = true }
-                    iconButton(system: camera.lastWarnings.isEmpty
-                                    ? "info.circle" : "exclamationmark.triangle.fill",
-                               size: 52, active: !camera.lastWarnings.isEmpty) { showParameters = true }
+                HStack {
+                    Spacer(minLength: 0)
+                    HStack(spacing: 16) {
+                        iconButton(system: flashIcon(), size: 52,
+                                   active: camera.flashMode != .off) { cycleFlash() }
+                        aspectButton(size: 52)
+                        iconButton(system: "timer", size: 52,
+                                   active: camera.timerSeconds > 0) { showTimerPicker = true }
+                        iconButton(system: "gearshape", size: 52, active: false) { showOptions = true }
+                        iconButton(system: camera.lastWarnings.isEmpty
+                                        ? "info.circle" : "exclamationmark.triangle.fill",
+                                   size: 52, active: !camera.lastWarnings.isEmpty) { showParameters = true }
+                    }
+                    Spacer(minLength: 0)
                 }
-                // 状态栏之下再留 22pt，既不贴顶也不贴取景画面
+                // 状态栏之下再留 22pt，居中一排，位置对齐 iPhone 原生顶部功能行
                 .padding(.top, max(windowSafeArea().top, 10) + 22)
                 Spacer(minLength: 0)
             }
@@ -938,14 +971,16 @@ struct ContentView: View {
             VStack {
                 Spacer(minLength: 0)
                 VStack(spacing: 6) {
-                    HStack(spacing: 24) {
+                    // 镜头档位：与 iPhone 一样居中排在快门上方
+                    HStack(spacing: 26) {
                         ForEach(LensKey.allCases) { compactLensButton($0, size: 40) }
                     }
+                    // 快门居中，左侧相册缩略图、右侧场景入口与快门同排
                     HStack {
                         thumbnailButton(size: 50)
                             .frame(width: 76, alignment: .leading)
                         Spacer(minLength: 0)
-                        sizedShutterButton(78)
+                        sizedShutterButton(84)
                         Spacer(minLength: 0)
                         sceneGridButton(size: 50)
                             .frame(width: 76, alignment: .trailing)

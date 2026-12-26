@@ -67,6 +67,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     private var pendingSettings: [Int64: PendingShot] = [:]
 
     let previewLayer = AVCaptureVideoPreviewLayer()
+    /// 画幅外压暗背景：与主预览共享同一 session，铺满整屏后压暗，
+    /// 让 4:3 非成片区的上下（横屏左右）黑条显示「被压暗的真实画面」而非死黑。
+    let backdropLayer = AVCaptureVideoPreviewLayer()
 
     @Published private(set) var isRunning = false
     @Published private(set) var activeLens: LensKey = .wide
@@ -278,6 +281,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         setConnectionAngle(previewLayer.connection, angle: p)
+        setConnectionAngle(backdropLayer.connection, angle: p)
         setConnectionAngle(photoOutput.connection(with: .video), angle: c)
         if orientation != state { orientation = state }
         CATransaction.commit()
@@ -317,6 +321,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             try configureSession()
             previewLayer.session = session
             previewLayer.videoGravity = .resizeAspectFill
+            backdropLayer.session = session
+            backdropLayer.videoGravity = .resizeAspectFill
             await startRunning()
             attachRotationObserver()
             setupVolumeKeyShutter()
