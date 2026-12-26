@@ -1307,9 +1307,25 @@ struct ContentView: View {
 
     // MARK: - 设置与标定面板
 
+    private var appVersionText: String {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        return "\(short) (\(build))"
+    }
+
     private var optionsSheet: some View {
         NavigationStack {
             List {
+                Section("版本") {
+                    HStack {
+                        Text("App 版本")
+                        Spacer()
+                        Text(appVersionText)
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
                 Section("曝光微调") {
                     HStack {
                         Text("EV 偏移（点按锁定后可直接在画面调亮）")
