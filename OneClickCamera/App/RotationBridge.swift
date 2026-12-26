@@ -58,12 +58,19 @@ final class RotationBridge: ObservableObject {
 
         guard probe == nil, let root = window.rootViewController else { return }
         let p = RotationProbeController()
-        p.view.frame = window.bounds
-        p.view.isUserInteractionEnabled = false
         p.view.backgroundColor = .clear
-        p.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        p.view.isUserInteractionEnabled = false
+
+        // 必须把 p.view 挂到 root.view 之下，与 addChild 声明的父子关系保持一致。
+        // 早期版本写成 root.addChild(p) 后 window.insertSubview(p.view, at: 0)，
+        // UIKit 会检测到 view 所属控制器与所在层级不符，抛
+        // UIViewControllerHierarchyInconsistency 并 abort()——每次启动必崩。
         root.addChild(p)
-        window.insertSubview(p.view, at: 0)
+        // 放在最底层：探测视图完全透明且不接收触摸，不能遮挡 SwiftUI 内容
+        root.view.insertSubview(p.view, at: 0)
+        // 挂载后再按容器实际尺寸铺满，避免 install 时机早于布局导致 0 尺寸
+        p.view.frame = root.view.bounds
+        p.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         p.didMove(toParent: root)
         probe = p
     }
@@ -172,6 +179,13 @@ final class ProbeAnchorView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         guard let w = window else { return }
-        MainActor.assumeIsolated { RotationBridge.shared.install(in: w) }
+        // 视图层级操作必须在主线程；didMoveToWindow 不保证已在主线程
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { RotationBridge.shared.install(in: w) }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { RotationBridge.shared.install(in: w) }
+            }
+        }
     }
 }
