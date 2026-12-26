@@ -3,12 +3,20 @@ import UIKit
 import AVFoundation
 import CoreMotion
 
-// MARK: - 预览层容器（v0.11.3：窗口锁定竖屏 + CoreMotion 单角自驱 -phi）
+// MARK: - 预览层容器（v0.11.4：画面旋转层 + 固定构图覆盖层分离）
 
-/// 裁剪到屏幕边界的外壳；spinView 是对角线正方形，由 RotationBridge 直接
-/// 逐帧设置 transform = -phi，相对世界稳定不动，任何中间角都盖满屏幕。
+/// 裁剪到屏幕边界的外壳。
+///  · spinView：对角线正方形，只含两层同源预览，由 RotationBridge 逐帧设
+///    transform = -phi，让景物相对世界稳定不动，任意角度盖满屏幕；
+///  · overlay：固定不旋转，绘制压暗与九宫格，始终轴对齐于屏幕
+///    （对标 iPhone「九宫格不动」），转场中隐藏、落定后按成片几何显示。
 final class PreviewClippingView: UIView {
     let spinView: CameraPreviewContainer
+    private let overlay = FrameOverlayView()
+    var onWindowAttach: (() -> Void)?
+    var showsGrid: Bool = true {
+        didSet { overlay.showsGrid = showsGrid }
+    }
 
     init(previewLayer: AVCaptureVideoPreviewLayer, backdropLayer: AVCaptureVideoPreviewLayer) {
         self.spinView = CameraPreviewContainer(previewLayer: previewLayer,
@@ -17,6 +25,7 @@ final class PreviewClippingView: UIView {
         backgroundColor = .black
         clipsToBounds = true
         addSubview(spinView)
+        addSubview(overlay)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -26,34 +35,153 @@ final class PreviewClippingView: UIView {
         let s = bounds.size
         spinView.center = CGPoint(x: s.width / 2, y: s.height / 2)
         spinView.setScreenSize(s)
+        overlay.frame = bounds
+    }
+
+    func updateGeometry(preview: CGSize, crop: CGSize) {
+        spinView.update(size: preview, crop: crop)
+        overlay.setBaseSizes(preview: preview, crop: crop)
+    }
+
+    /// 由 RotationBridge 每帧直调：只设 spinView.transform。
+    /// 覆盖层随偏离整档的角度连续淡出/淡入（约 17° 内淡入），
+    /// 几何切换发生在 alpha = 0 时，既不斜转、也无末帧硬跳。
+    func applyRotation(angle: CGFloat) {
+        spinView.transform = CGAffineTransform(rotationAngle: angle)
+        let phi = Double(-angle)
+        let quarter = Int(round(phi / (.pi / 2)))
+        let dist = abs(phi - Double(quarter) * (.pi / 2))
+        overlay.setQuarter(quarter)
+        overlay.alpha = CGFloat(min(1.0, max(0.0, 1.0 - dist / 0.30)))
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { onWindowAttach?() }
     }
 }
 
+/// 固定的压暗与九宫格覆盖层：自身永不旋转，只按落定象限切换轴对齐几何。
+private final class FrameOverlayView: UIView {
+    private let barLayer = CAShapeLayer()
+    private let dimLayer = CAShapeLayer()
+    private let gridLayer = CAShapeLayer()
+    private var basePreview: CGSize = .zero
+    private var baseCrop: CGSize = .zero
+    private var quarter: Int = 0
+
+    var showsGrid: Bool = true {
+        didSet {
+            gridLayer.isHidden = !showsGrid
+            if showsGrid { redraw() }
+        }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        barLayer.fillColor = UIColor.black.withAlphaComponent(0.58).cgColor
+        barLayer.fillRule = .evenOdd
+        dimLayer.fillColor = UIColor.black.withAlphaComponent(0.42).cgColor
+        dimLayer.fillRule = .evenOdd
+        gridLayer.fillColor = nil
+        gridLayer.strokeColor = UIColor.white.withAlphaComponent(0.72).cgColor
+        gridLayer.lineWidth = 0.8
+        layer.addSublayer(barLayer)
+        layer.addSublayer(dimLayer)
+        layer.addSublayer(gridLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setBaseSizes(preview: CGSize, crop: CGSize) {
+        guard basePreview != preview || baseCrop != crop else { return }
+        basePreview = preview
+        baseCrop = crop
+        redraw()
+    }
+
+    func setQuarter(_ q: Int) {
+        guard quarter != q else { return }
+        quarter = q
+        redraw()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        redraw()
+    }
+
+    private func redraw() {
+        let bounds = self.bounds
+        guard bounds.width > 1, bounds.height > 1,
+              basePreview.width > 1, basePreview.height > 1 else { return }
+
+        let transposed = (quarter % 2 != 0)
+        let s = transposed ? CGSize(width: basePreview.height, height: basePreview.width)
+                           : basePreview
+        let c0 = (baseCrop.width > 1 && baseCrop.height > 1) ? baseCrop : basePreview
+        let c = transposed ? CGSize(width: c0.height, height: c0.width) : c0
+
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let big = CGRect(x: -10, y: -10, width: bounds.width + 20, height: bounds.height + 20)
+        let f = CGRect(x: center.x - s.width / 2, y: center.y - s.height / 2,
+                       width: s.width, height: s.height)
+        let cr = CGRect(x: center.x - c.width / 2, y: center.y - c.height / 2,
+                        width: c.width, height: c.height)
+
+        func align(_ l: CAShapeLayer) {
+            l.bounds = big
+            l.position = .zero
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        let barPath = UIBezierPath(rect: big)
+        barPath.append(UIBezierPath(rect: f))
+        align(barLayer)
+        barLayer.path = barPath.cgPath
+
+        if c.width < s.width - 1 || c.height < s.height - 1 {
+            let dp = UIBezierPath(rect: f)
+            dp.append(UIBezierPath(roundedRect: cr, cornerRadius: 12))
+            align(dimLayer)
+            dimLayer.path = dp.cgPath
+            dimLayer.isHidden = false
+        } else {
+            dimLayer.path = nil
+            dimLayer.isHidden = true
+        }
+
+        if !gridLayer.isHidden {
+            let p = UIBezierPath()
+            for i in 1..<3 {
+                let x = cr.minX + cr.width * CGFloat(i) / 3
+                p.move(to: CGPoint(x: x, y: cr.minY))
+                p.addLine(to: CGPoint(x: x, y: cr.maxY))
+                let y = cr.minY + cr.height * CGFloat(i) / 3
+                p.move(to: CGPoint(x: cr.minX, y: y))
+                p.addLine(to: CGPoint(x: cr.maxX, y: y))
+            }
+            align(gridLayer)
+            gridLayer.path = p.cgPath
+        } else {
+            gridLayer.path = nil
+        }
+
+        CATransaction.commit()
+    }
+}
+
+/// 只含两层同源预览的旋转容器：对角线正方形，任意中间角盖满屏幕，无黑三角。
 final class CameraPreviewContainer: UIView {
     private let previewLayer: AVCaptureVideoPreviewLayer
     private let backdropLayer: AVCaptureVideoPreviewLayer
-    /// previewLayer 尺寸（= CameraGeometry.previewFillRect.size）
     private var targetSize: CGSize = .zero
-    /// 成片尺寸（= CameraGeometry.cropRect.size）：驱动压暗内框与三分网格
     private var targetCrop: CGSize = .zero
-    /// 画幅外压暗遮罩（v0.10.0）：盖在铺满屏的 backdropLayer 上、挖掉完整传感器预览区，
-    /// 于是 4:3 的上下（横屏左右）非成片区是「压暗的真实画面」，不是死黑。
-    private let barLayer = CAShapeLayer()
-    /// 非成片区压暗（v0.9.7）：even-odd 挖掉成片区，4:3 时两者重合自动隐藏
-    private let dimLayer = CAShapeLayer()
-    /// 三分构图网格。必须与遮罩同处容器内：它标注的是「有效画幅」，
-    /// 而画幅在转场中是静止的，若留在 SwiftUI 层就会随屏幕正转而错位。
-    private let gridLayer = CAShapeLayer()
     private var normalSize: CGSize = .zero
-    /// 是否显示构图网格（由 SwiftUI 侧注入）
-    var showsGrid: Bool = true {
-        didSet {
-            guard showsGrid != oldValue else { return }
-            gridLayer.isHidden = !showsGrid
-            if showsGrid { updateLayerFrames() }
-        }
-    }
-    var onWindowAttach: (() -> Void)?
 
     init(previewLayer: AVCaptureVideoPreviewLayer, backdropLayer: AVCaptureVideoPreviewLayer) {
         self.previewLayer = previewLayer
@@ -63,23 +191,7 @@ final class CameraPreviewContainer: UIView {
         backdropLayer.videoGravity = .resizeAspectFill
         previewLayer.videoGravity = .resizeAspectFill
         layer.addSublayer(backdropLayer)
-
-        // 所有压暗/网格与两层预览同处此容器（共享同一坐标系）：
-        // 若留在 SwiftUI 层独立重排，转场时会与画面错帧，出现斜黑边扫过画面。
-        barLayer.fillColor = UIColor.black.withAlphaComponent(0.58).cgColor
-        barLayer.fillRule = .evenOdd
-        layer.addSublayer(barLayer)
-
         layer.addSublayer(previewLayer)
-
-        dimLayer.fillColor = UIColor.black.withAlphaComponent(0.42).cgColor
-        dimLayer.fillRule = .evenOdd
-        layer.addSublayer(dimLayer)
-
-        gridLayer.fillColor = nil
-        gridLayer.strokeColor = UIColor.white.withAlphaComponent(0.72).cgColor
-        gridLayer.lineWidth = 0.8
-        layer.addSublayer(gridLayer)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -99,8 +211,7 @@ final class CameraPreviewContainer: UIView {
     }
 
     /// 容器边长取屏幕对角线，做成正方形。
-    /// 正方形绕中心旋转任意角度都盖满屏幕（外接圆半径 = 屏幕半对角），
-    /// 全程不改 frame / bounds，无缩放呼吸、无黑三角。
+    /// 正方形绕中心旋转任意角度都盖满屏幕，全程不改 frame / bounds，无缩放呼吸。
     private func boundsSize(for screen: CGSize) -> CGSize {
         guard screen.width > 1, screen.height > 1 else { return screen }
         let d = hypot(screen.width, screen.height)
@@ -117,74 +228,16 @@ final class CameraPreviewContainer: UIView {
     private func updateLayerFrames() {
         guard targetSize.width > 1, targetSize.height > 1 else { return }
         let s = targetSize
-        let c = (targetCrop.width > 1 && targetCrop.height > 1) ? targetCrop : s
-        // 遮罩要盖到整个对角正方形之外，因此转到任意角度都不会漏出底色
         let half = max(max(bounds.width, bounds.height) / 2,
                        hypot(s.width, s.height) / 2)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-
-        // 与 CameraGeometry.previewFillRect 同尺寸，但在中心基准坐标下居中
         let f = CGRect(x: -s.width / 2, y: -s.height / 2, width: s.width, height: s.height)
         if previewLayer.frame != f { previewLayer.frame = f }
-
-        // 背景预览铺满整个对角正方形：任意旋转角下，压暗区显示的都是真实画面
         let big = CGRect(x: -half, y: -half, width: half * 2, height: half * 2)
         if backdropLayer.frame != big { backdropLayer.frame = big }
-
-        // 画幅外压暗：整个对角正方形挖掉传感器预览区。
-        // 覆盖到可见区之外，转到任意角度都不会漏出背景色。
-        //
-        // 关键：容器 bounds 以中心为原点（origin = -half），所以 CAShapeLayer 必须
-        // 用 bounds + position = .zero 建立「局部坐标 == 容器中心坐标」；
-        // 绝不能写 layer.frame = big——frame 会把 bounds.origin 留在 (0,0)、
-        // position 设为 big 中心 (0,0)，导致路径整体被偏移 (-half,-half)，
-        // v0.9.7 的左上角纯黑象限就是这么来的（同时把网格推到了屏幕外）。
-        func alignCenterOrigin(_ l: CAShapeLayer) {
-            l.bounds = big
-            l.position = .zero
-        }
-        let barPath = UIBezierPath(rect: big)
-        barPath.append(UIBezierPath(rect: f))
-        alignCenterOrigin(barLayer)
-        barLayer.path = barPath.cgPath
-
-        // 预览区内、成片区外的压暗（16:9 / 1:1 生效；4:3 两者重合不画）
-        let cr = CGRect(x: -c.width / 2, y: -c.height / 2, width: c.width, height: c.height)
-        if c.width < s.width - 1 || c.height < s.height - 1 {
-            let dp = UIBezierPath(rect: f)
-            dp.append(UIBezierPath(roundedRect: cr, cornerRadius: 12))
-            alignCenterOrigin(dimLayer)
-            dimLayer.path = dp.cgPath
-            dimLayer.isHidden = false
-        } else {
-            dimLayer.path = nil
-            dimLayer.isHidden = true
-        }
-
-        // 三分构图网格标注成片区（最终照片），与压暗内框一致
-        if !gridLayer.isHidden {
-            let gw = c.width / 2, gh = c.height / 2
-            let p = UIBezierPath()
-            for i in 1..<3 {
-                let x = -gw + c.width * CGFloat(i) / 3
-                p.move(to: CGPoint(x: x, y: -gh))
-                p.addLine(to: CGPoint(x: x, y: gh))
-                let y = -gh + c.height * CGFloat(i) / 3
-                p.move(to: CGPoint(x: -gw, y: y))
-                p.addLine(to: CGPoint(x: gw, y: y))
-            }
-            gridLayer.path = p.cgPath
-            alignCenterOrigin(gridLayer)
-        }
-
         CATransaction.commit()
-    }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        if window != nil { onWindowAttach?() }
     }
 }
 
@@ -197,17 +250,21 @@ struct PreviewView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PreviewClippingView {
         let v = PreviewClippingView(previewLayer: layer, backdropLayer: backdropLayer)
-        v.spinView.onWindowAttach = onWindowAttach
-        v.spinView.showsGrid = showsGrid
-        v.spinView.update(size: geometry.previewFillRect.size, crop: geometry.cropRect.size)
+        v.onWindowAttach = onWindowAttach
+        v.showsGrid = showsGrid
+        v.updateGeometry(preview: geometry.previewFillRect.size,
+                         crop: geometry.cropRect.size)
+        RotationBridge.shared.clippingView = v
         RotationBridge.shared.previewContainer = v.spinView
         return v
     }
 
     func updateUIView(_ uiView: PreviewClippingView, context: Context) {
-        uiView.spinView.onWindowAttach = onWindowAttach
-        uiView.spinView.showsGrid = showsGrid
-        uiView.spinView.update(size: geometry.previewFillRect.size, crop: geometry.cropRect.size)
+        uiView.onWindowAttach = onWindowAttach
+        uiView.showsGrid = showsGrid
+        uiView.updateGeometry(preview: geometry.previewFillRect.size,
+                              crop: geometry.cropRect.size)
+        RotationBridge.shared.clippingView = uiView
         RotationBridge.shared.previewContainer = uiView.spinView
     }
 }
@@ -234,17 +291,17 @@ struct RotatingIconHost<Content: View>: UIViewRepresentable {
             hc.view.bottomAnchor.constraint(equalTo: host.bottomAnchor)
         ])
         context.coordinator.hosting = hc
-        RotationBridge.shared.registerTopIconHost(host)
+        RotationBridge.shared.registerRotatingHost(host)
         return host
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
         context.coordinator.hosting?.rootView = content
-        RotationBridge.shared.registerTopIconHost(uiView)
+        RotationBridge.shared.registerRotatingHost(uiView)
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
-        RotationBridge.shared.unregisterTopIconHost(uiView)
+        RotationBridge.shared.unregisterRotatingHost(uiView)
     }
 
     final class Coordinator {
@@ -716,31 +773,32 @@ struct ContentView: View {
                 //  · 两者重合时线变黄并加长，表示已配平 —— 比单独一条线好用，
                 //    用户不用猜「现在歪多少」，一眼能看到两条线的夹角在收小。
                 if level.isActive {
-                    let cy = viewSize.height / 2
-
-                    Group {
-                        // 基准虚线（世界水平）
-                        HStack(spacing: 6) {
-                            ForEach(0..<9, id: \.self) { _ in
-                                Rectangle()
-                                    .fill(Color.white.opacity(0.35))
-                                    .frame(width: 14, height: 1)
+                    // 水平仪整组由 UIKit 宿主按连续角 -phi 直驱，
+                    // 不再用离散 snappedAngle 做 SwiftUI 旋转（消除吸附帧硬跳 90°）。
+                    RotatingIconHost(content:
+                        ZStack {
+                            // 基准虚线（世界水平）
+                            HStack(spacing: 6) {
+                                ForEach(0..<9, id: \.self) { _ in
+                                    Rectangle()
+                                        .fill(Color.white.opacity(0.35))
+                                        .frame(width: 14, height: 1)
+                                }
                             }
-                        }
-                        .position(x: viewSize.width / 2, y: cy)
 
-                        // 倾斜指示线：绕中心旋转 roll，长度按配平状态变化
-                        let deg = level.roll * 180 / .pi
-                        Rectangle()
-                            .fill(level.isLevel ? Color.yellow : Color.white.opacity(0.92))
-                            .frame(width: level.isLevel ? geom.cropRect.width * 0.5 : geom.cropRect.width * 0.34,
-                                   height: level.isLevel ? 2.5 : 1.6)
-                            .rotationEffect(.degrees(deg))
-                            .position(x: viewSize.width / 2, y: cy)
-                            .shadow(color: .black.opacity(0.35), radius: 1.5)
-                    }
+                            // 倾斜指示线：相对世界水平的真实倾角
+                            let deg = (level.roll + rotationBridge.snappedAngle) * 180 / .pi
+                            Rectangle()
+                                .fill(level.isLevel ? Color.yellow : Color.white.opacity(0.92))
+                                .frame(width: level.isLevel ? geom.cropRect.width * 0.5 : geom.cropRect.width * 0.34,
+                                       height: level.isLevel ? 2.5 : 1.6)
+                                .rotationEffect(.degrees(deg))
+                                .shadow(color: .black.opacity(0.35), radius: 1.5)
+                        }
+                        .frame(width: viewSize.width, height: viewSize.height)
+                    )
                     .frame(width: viewSize.width, height: viewSize.height)
-                    .rotationEffect(.radians(-rotationBridge.snappedAngle))
+                    .position(x: viewSize.width / 2, y: viewSize.height / 2)
                     .allowsHitTesting(false)
                 }
 
@@ -918,6 +976,7 @@ struct ContentView: View {
 
     /// 顶部三个低频设置项（闪光、比例、定时），中心 y≈95pt。
     /// 每个图标各有 UIKit 旋转宿主，位置留在机身顶部原地，图标自身转 -phi。
+    /// 中心距 72pt（48pt 图标净距 24pt），符合原生手感、不过挤也不散。
     /// 设置齿轮已移到底部右侧原六点按钮位置。
     private var topControlBar: some View {
         let p = Self.portraitLayout
@@ -926,7 +985,7 @@ struct ContentView: View {
             RotatingIconHost(content: iconButton(system: flashIcon(), size: 48,
                                                  active: camera.flashMode != .off) { cycleFlash() })
                 .frame(width: 48, height: 48)
-                .position(x: p.width / 2 - 56, y: y)
+                .position(x: p.width / 2 - 72, y: y)
 
             RotatingIconHost(content: aspectButton(size: 48))
                 .frame(width: 48, height: 48)
@@ -935,13 +994,13 @@ struct ContentView: View {
             RotatingIconHost(content: iconButton(system: "timer", size: 48,
                                                  active: camera.timerSeconds > 0) { showTimerPicker = true })
                 .frame(width: 48, height: 48)
-                .position(x: p.width / 2 + 56, y: y)
+                .position(x: p.width / 2 + 72, y: y)
         }
         .frame(width: p.width, height: p.height)
     }
 
-    /// 底部控件（不旋转，留在机身底部原地）：
-    ///  · 变焦档位 `.5 / 1x / 3`：y = h - 249；
+    /// 底部控件（留在机身底部原地）：
+    ///  · 变焦档位 `.5 / 1x / 3`：y = h - 249，整行套旋转宿主，自身转 -phi 横躺；
     ///  · 快门 84pt 白圆：y = h - 154，右侧 y = h - 150 是设置齿轮（原六点位置）；
     ///  · 最底行：左相册、中间场景切换胶囊、右实时参数。
     private var bottomControlBar: some View {
@@ -951,9 +1010,13 @@ struct ContentView: View {
         let safeBottom = Self.portraitSafeBottom
 
         return ZStack {
-            HStack(spacing: 22) {
-                ForEach(LensKey.allCases) { compactLensButton($0, size: 46) }
-            }
+            RotatingIconHost(content:
+                HStack(spacing: 22) {
+                    ForEach(LensKey.allCases) { compactLensButton($0, size: 46) }
+                }
+                .frame(width: 182, height: 46)
+            )
+            .frame(width: 182, height: 46)
             .position(x: w / 2, y: h - 249)
 
             sizedShutterButton(84)

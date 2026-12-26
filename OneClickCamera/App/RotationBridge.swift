@@ -3,18 +3,17 @@ import UIKit
 import QuartzCore
 import CoreMotion
 
-/// v0.11.3 旋转架构：窗口锁定竖屏 + CoreMotion 单一连续角度自驱。
+/// v0.11.4 旋转架构：窗口锁定竖屏 + CoreMotion 单角实时跟手自驱。
 ///
-/// 彻底退出 UIKit 窗口自动旋转链路（没有 targetTransform、bounds 插值、
-/// 连接角离散切换、落定帧硬甩），因此从结构上不存在「切片抖动」。
-///
-/// 唯一角度源 phi(t)（重力矢量 + 45° 滞回吸附到 90° 整数倍 + smoothstep 平滑）：
-///   · 预览连接角恒定 90°，容器 transform = -phi  → 景物相对世界全程不动；
-///     容器是对角线正方形，任意中间角都盖满屏幕，无黑三角；
-///   · 顶部三个图标的 UIKit 宿主 transform = -phi  → 留在机身顶部原地、自身转 90° 横躺；
-///   · 底部控件 transform = 0                     → 留在机身底部不动；
-///   · 压暗 / 九宫格在预览容器内，自动跟随 -phi；
-///   · 拍照连接角 = 90° - snappedPhi，由 CoreMotion 独立驱动，保证横屏成片方向正确。
+/// 相比 v0.11.3 去掉「45° 阈值触发 + 0.38s 固定 smoothstep」的延迟动画：
+///   · displayAngle 每帧指数逼近低通后的重力角（τ=0.035s，仅约 2 帧跟手延迟）；
+///   · 只在设备接近静止且已贴近 90° 整数倍时做连续指数轻吸附（τ=0.14s），
+///     没有固定时长收尾、没有末帧硬跳；
+///   · 预览连接角恒定 90°、全程零切换；预览容器 transform = -phi 逐帧直驱；
+///   · 旋转宿主（顶部三图标、变焦档位）transform = -phi 逐帧直驱；
+///   · 九宫格 / 压暗由 PreviewClippingView 的固定覆盖层绘制，转场中隐藏、
+///     落定后按旋转后的成片区几何显示，全程不斜转；
+///   · 拍照连接角 = 90° - targetQuarter*90°，由滞回象限独立保证成片方向正确。
 ///
 /// 所有逐帧变换都直接改 UIView.transform，不写 @Published、不触发 SwiftUI 重绘。
 @MainActor
@@ -27,16 +26,18 @@ final class RotationBridge: ObservableObject {
     weak var previewContainer: CameraPreviewContainer? {
         didSet { applyDisplayAngle() }
     }
+    weak var clippingView: PreviewClippingView? {
+        didSet { applyDisplayAngle() }
+    }
 
-    /// 顶部图标宿主：只旋转自身（位置不动），逐帧由 UIKit 直驱
     private final class WeakView {
         weak var view: UIView?
         init(_ v: UIView) { view = v }
     }
-    private var topIconHosts: [WeakView] = []
+    private var rotatingHosts: [WeakView] = []
 
-    /// 落定到 90° 整数倍时更新一次，供水平仪/显示参考（非逐帧）
-    @Published private(set) var snappedQuarter: Int = 0
+    /// 象限（0/±1/±2）：仅用于拍照角与水平仪参考，非逐帧显示角
+    private(set) var targetQuarter: Int = 0
     var snappedAngle: Double { Double(targetQuarter) * (.pi / 2) }
     private(set) var isTransitioning = false
 
@@ -45,15 +46,11 @@ final class RotationBridge: ObservableObject {
     private var running = false
 
     private var stableAngle: Double = 0        // 低通后的重力角（弧度，顺时针为正）
-    private var targetQuarter: Int = 0         // 吸附目标 = targetQuarter * 90°
-    private var lastMotionTimestamp: TimeInterval = 0
-
     private var displayAngle: Double = 0       // 当前实际显示角（弧度，连续）
-    private var animStartAngle: Double = 0
-    private var animTargetAngle: Double = 0
-    private var animStartTime: CFTimeInterval = 0
-    private var animDuration: Double = 0.38
-    private var animating = false
+    private var lastMotionTimestamp: TimeInterval = 0
+    private var lastTickTime: CFTimeInterval = 0
+    private var recentSpeed: Double = 0        // 最近一次运动角速度（rad/s）
+    private var lastMotionWallTime: CFTimeInterval = 0
 
     private init() {}
 
@@ -67,6 +64,8 @@ final class RotationBridge: ObservableObject {
             guard let data else { return }
             MainActor.assumeIsolated { self?.handleMotion(data) }
         }
+        lastTickTime = CACurrentMediaTime()
+        lastMotionWallTime = lastTickTime
         let link = CADisplayLink(target: self, selector: #selector(displayTick(_:)))
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -82,19 +81,19 @@ final class RotationBridge: ObservableObject {
         displayLink = nil
     }
 
-    // MARK: - 宿主注册
+    // MARK: - 宿主注册（顶部图标 / 变焦档位）
 
-    func registerTopIconHost(_ view: UIView) {
-        topIconHosts.removeAll { $0.view == nil || $0.view === view }
-        topIconHosts.append(WeakView(view))
+    func registerRotatingHost(_ view: UIView) {
+        rotatingHosts.removeAll { $0.view == nil || $0.view === view }
+        rotatingHosts.append(WeakView(view))
         applyDisplayAngle(to: view)
     }
 
-    func unregisterTopIconHost(_ view: UIView) {
-        topIconHosts.removeAll { $0.view == nil || $0.view === view }
+    func unregisterRotatingHost(_ view: UIView) {
+        rotatingHosts.removeAll { $0.view == nil || $0.view === view }
     }
 
-    // MARK: - 重力 → 连续角
+    // MARK: - 重力 → 连续角（实时跟手）
 
     private func handleMotion(_ data: CMDeviceMotion) {
         let g = data.gravity
@@ -106,57 +105,49 @@ final class RotationBridge: ObservableObject {
         let raw = atan2(g.x, -g.y)
         let dt = min(max(data.timestamp - lastMotionTimestamp, 0.001), 0.1)
         lastMotionTimestamp = data.timestamp
-        let alpha = 1.0 - exp(-dt / 0.05)
+        let alpha = 1.0 - exp(-dt / 0.035)
 
         // 展开到最近分支，避免 ±π 处跳变
         var delta = raw - stableAngle
         while delta > .pi { delta -= 2 * .pi }
         while delta < -.pi { delta += 2 * .pi }
         stableAngle += delta * alpha
+        recentSpeed = abs(delta) / dt
+        lastMotionWallTime = CACurrentMediaTime()
 
+        // 象限滞回只驱动拍照角（预览角恒定 90°，不参与显示）
         let targetRad = Double(targetQuarter) * (.pi / 2)
-        // 45° + 余量滞回：接近 45° 不来回吸附，过阈值才切下一档
         if abs(stableAngle - targetRad) > .pi / 4 + 0.10 {
             let next = Int((stableAngle / (.pi / 2)).rounded())
             if next != targetQuarter {
                 targetQuarter = next
-                snappedQuarter = next
                 syncCaptureAngle()
-                beginEase(to: Double(next) * (.pi / 2))
             }
         }
     }
 
-    private func beginEase(to target: Double) {
-        let diff = abs(target - displayAngle)
-        if diff < 0.001 {
-            displayAngle = target
-            applyDisplayAngle()
-            return
-        }
-        animStartAngle = displayAngle
-        animTargetAngle = target
-        animStartTime = CACurrentMediaTime()
-        // 90° 走 0.38s（smoothstep 峰值 5.6°/帧 @60fps，与 iPhone 实测同量级）
-        animDuration = min(max(0.38 * diff / (.pi / 2), 0.16), 0.55)
-        animating = true
-    }
-
     @objc private nonisolated func displayTick(_ link: CADisplayLink) {
-        MainActor.assumeIsolated { stepAnimation() }
+        MainActor.assumeIsolated { stepDisplay() }
     }
 
-    private func stepAnimation() {
-        guard animating else { return }
-        let t = min(max((CACurrentMediaTime() - animStartTime) / animDuration, 0), 1)
-        let eased = t * t * (3.0 - 2.0 * t)
-        displayAngle = animStartAngle + (animTargetAngle - animStartAngle) * eased
+    /// 每帧一步指数逼近：跟手 τ=0.035s；静止且贴近整档时轻吸附 τ=0.14s。
+    /// 无分段曲线、无固定时长、无末帧归零，因此不产生「最后跳一下」。
+    private func stepDisplay() {
+        let now = CACurrentMediaTime()
+        let dt = min(max(now - lastTickTime, 0.001), 0.05)
+        lastTickTime = now
+        let still = (now - lastMotionWallTime) > 0.12 || recentSpeed < 0.12
+
+        let nearest = (stableAngle / (.pi / 2)).rounded() * (.pi / 2)
+        let snap = still && abs(stableAngle - nearest) < 0.09   // 约 5.2°
+        let goal = snap ? nearest : stableAngle
+        let tau = snap ? 0.14 : 0.035
+        let a = 1.0 - exp(-dt / tau)
+        displayAngle += (goal - displayAngle) * a
+        if abs(goal - displayAngle) < 0.0004 { displayAngle = goal }
+
+        isTransitioning = abs(displayAngle - (displayAngle / (.pi / 2)).rounded() * (.pi / 2)) > 0.012
         applyDisplayAngle()
-        if t >= 1 {
-            animating = false
-            displayAngle = animTargetAngle
-            applyDisplayAngle()
-        }
     }
 
     // MARK: - 应用变换（纯 UIKit，无 SwiftUI 重绘）
@@ -166,7 +157,8 @@ final class RotationBridge: ObservableObject {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         previewContainer?.transform = CGAffineTransform(rotationAngle: angle)
-        for box in topIconHosts {
+        clippingView?.applyRotation(angle: angle)
+        for box in rotatingHosts {
             box.view?.transform = CGAffineTransform(rotationAngle: angle)
         }
         CATransaction.commit()
@@ -179,7 +171,7 @@ final class RotationBridge: ObservableObject {
         CATransaction.commit()
     }
 
-    /// 拍照连接角由物理方向独立驱动：竖持 90°，顺时针横持 0°，逆时针横持 180°，倒置 270°
+    /// 拍照连接角由物理象限独立驱动：竖持 90°，顺时针横持 0°，逆时针横持 180°，倒置 270°
     private func syncCaptureAngle() {
         let deg = CGFloat(90 - targetQuarter * 90)
         let landscape = targetQuarter % 2 != 0
