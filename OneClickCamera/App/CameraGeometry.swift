@@ -31,6 +31,62 @@ struct CameraGeometry {
         }
     }
 
+    /// 取景层在屏幕上的矩形：按**完整传感器比例**铺满屏幕（aspectFill）。
+    ///
+    /// v0.9.6 起改为「铺满」，与 iPhone 一致：
+    ///  · 取景显示的永远是完整传感器画面（4:3），按 aspectFill 填满屏幕，
+    ///    屏幕比传感器更长时裁掉长边两侧 → 屏幕上没有任何暗边或黑边；
+    ///  · 因此 4:3 时取景被裁掉的那部分，在成片里**仍然存在**（成片比取景更宽），
+    ///    这正是原生相机「取景撑满、成片更全」的行为；
+    ///  · 选 16:9 / 1:1 时，成片只取传感器中间一块，其余部分由
+    ///    `cropHintRect` 压暗提示。
+    ///
+    /// 旧实现按 effectiveAspect 铺开并内接，导致 16:9 时取景只剩成片区、
+    /// 且四周要铺 55% 黑遮罩；遮罩随容器反向旋转，转屏中途必露边缘。
+    var previewFillRect: CGRect {
+        let w = max(viewSize.width, 1)
+        let h = max(viewSize.height, 1)
+        let t = sensorAspect
+        let bw: CGFloat
+        let bh: CGFloat
+        if w / h > t {
+            bw = w
+            bh = w / t
+        } else {
+            bh = h
+            bw = h * t
+        }
+        return CGRect(x: (w - bw) / 2, y: (h - bh) / 2, width: bw, height: bh)
+    }
+
+    /// 成片区提示矩形（视图坐标）。4:3 时返回 nil —— 取景铺满、成片更全，
+    /// 屏幕上没有任何「白拍」的区域，与原生相机一致，不压暗。
+    ///
+    /// 非 4:3 时，成片按 effectiveAspect 从传感器中间裁出，屏幕上超出这块
+    /// 的区域不会被保存，用压暗提示（对标 iPhone 的比例提示）。
+    ///
+    /// 例（428×926 竖屏）：
+    ///  · 16:9 → 成片 9:16 = 428×761，上下各 82.5 压暗；
+    ///  · 1:1  → 成片 428×428，上下各 249 压暗。
+    var cropHintRect: CGRect? {
+        guard aspect != .fourThree else { return nil }
+        let w = max(viewSize.width, 1)
+        let h = max(viewSize.height, 1)
+        let t = effectiveAspect
+        let bw: CGFloat
+        let bh: CGFloat
+        if w / h > t {
+            bh = h
+            bw = h * t
+        } else {
+            bw = w
+            bh = w / t
+        }
+        let r = CGRect(x: (w - bw) / 2, y: (h - bh) / 2, width: bw, height: bh)
+        if abs(r.width - w) < 0.5 && abs(r.height - h) < 0.5 { return nil }
+        return r
+    }
+
     /// 有效画幅在屏幕中的矩形（居中内接于 viewSize）
     var cropRect: CGRect {
         let w = max(viewSize.width, 1)
