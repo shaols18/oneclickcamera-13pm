@@ -825,70 +825,35 @@ struct ContentView: View {
 
     // MARK: - 横竖屏共用控件
 
-    private var settingsButton: some View {
-        Button { showOptions = true } label: {
-            Image(systemName: "gearshape")
-                .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(.white)
-                .frame(width: 36, height: 36)
-                .background(.black.opacity(0.4), in: Circle())
-        }
-        .accessibilityLabel("设置与标定")
-    }
-
-    private var infoButton: some View {
-        Button { showParameters = true } label: {
-            Image(systemName: camera.lastWarnings.isEmpty ? "info.circle" : "exclamationmark.triangle.fill")
-                .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(camera.lastWarnings.isEmpty ? .white : .yellow)
-                .frame(width: 36, height: 36)
-                .background(.black.opacity(0.4), in: Circle())
-        }
-        .accessibilityLabel("参数与人像调节")
-    }
-
-    private func lensButton(_ key: LensKey) -> some View {
-        Button { selectLens(key) } label: {
-            Text(shortLensLabel(key))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(camera.activeLens == key ? .yellow : .white)
-                .frame(width: 44, height: 44)
-                .background(camera.activeLens == key ? .black.opacity(0.6) : .black.opacity(0.32),
-                            in: Circle())
-        }
-        .accessibilityLabel(key.label)
-    }
-
-    private var thumbnailButton: some View {
+    private func thumbnailButton(size: CGFloat) -> some View {
         Button { openPhotos() } label: {
             ZStack {
-                RoundedRectangle(cornerRadius: 9)
+                RoundedRectangle(cornerRadius: size * 0.18)
                     .fill(Color.white.opacity(0.18))
-                    .frame(width: 50, height: 50)
+                    .frame(width: size, height: size)
                 if let img = camera.lastCapturedImage {
                     Image(uiImage: img)
                         .resizable()
                         .scaledToFill()
-                        .frame(width: 48, height: 48)
+                        .frame(width: size - 4, height: size - 4)
                         .clipped()
-                        .cornerRadius(8)
+                        .cornerRadius(size * 0.16)
                 } else {
                     Image(systemName: "photo")
-                        .font(.system(size: 20))
+                        .font(.system(size: size * 0.4))
                         .foregroundStyle(.white)
                 }
             }
         }
-        .frame(width: 54, height: 50)
         .accessibilityLabel("打开相册")
     }
 
-    private var sceneGridButton: some View {
+    private func sceneGridButton(size: CGFloat) -> some View {
         Button { showScenePicker = true } label: {
             Image(systemName: "square.grid.2x2.fill")
-                .font(.system(size: 19))
+                .font(.system(size: size * 0.38))
                 .foregroundStyle(.white)
-                .frame(width: 50, height: 50)
+                .frame(width: size, height: size)
                 .background(.black.opacity(0.4), in: Circle())
         }
         .accessibilityLabel("场景列表")
@@ -914,82 +879,101 @@ struct ContentView: View {
     /// 44pt 的圆纽放在 14pt 安全区之外即可完整落在可视区。
     private var controlColumn: some View {
         GeometryReader { g in
+            let short = g.size.height < 620
             let bottomInset = max(g.safeAreaInsets.bottom, 14)
             let sideInset = max(max(g.safeAreaInsets.trailing, g.safeAreaInsets.leading), 14)
-            HStack(spacing: 0) {
+            let dim: CGFloat = short ? 38 : 44
+            let gap: CGFloat = short ? 6 : 10
+            HStack(spacing: 8) {
                 Spacer(minLength: 0)
-                VStack(spacing: 12) {
-                    // 上段：低频设置项
-                    VStack(spacing: 10) {
-                        iconButton(system: flashIcon(),
+                if short {
+                    // 横屏高度只有 ~428pt，一列放不下 8 个 44pt 圆纽（需约 636pt），
+                    // 会溢出到屏幕外。改为两列：右列是拍摄动作，左列是设置与焦段。
+                    VStack(spacing: gap) {
+                        ForEach(LensKey.allCases) { compactLensButton($0, size: dim - 4) }
+                        iconButton(system: flashIcon(), size: dim,
                                    active: camera.flashMode != .off) { cycleFlash() }
-                        iconButton(system: "timer",
+                        iconButton(system: "timer", size: dim,
                                    active: camera.timerSeconds > 0) { cycleTimer() }
-                        aspectButton
-                        iconButton(system: "gearshape", active: false) { showOptions = true }
+                        aspectButton(size: dim)
+                        iconButton(system: "gearshape", size: dim, active: false) { showOptions = true }
+                    }
+                    .frame(maxHeight: .infinity, alignment: .center)
+
+                    VStack(spacing: gap) {
+                        sizedShutterButton(short ? 68 : 84)
+                        sceneGridButton(size: dim + 6)
+                        thumbnailButton(size: dim + 6)
                         iconButton(system: camera.lastWarnings.isEmpty
                                         ? "info.circle" : "exclamationmark.triangle.fill",
-                                   active: !camera.lastWarnings.isEmpty) { showParameters = true }
+                                   size: dim, active: !camera.lastWarnings.isEmpty) { showParameters = true }
                     }
-                    .padding(.vertical, 8)
-                    .padding(.horizontal, 6)
-                    .background(.black.opacity(0.28), in: Capsule())
+                    .frame(maxHeight: .infinity, alignment: .center)
+                } else {
+                    // 竖屏高度充裕：单列上下排列，低频设置在上、拍摄动作在下。
+                    VStack(spacing: gap) {
+                        iconButton(system: flashIcon(), size: dim,
+                                   active: camera.flashMode != .off) { cycleFlash() }
+                        iconButton(system: "timer", size: dim,
+                                   active: camera.timerSeconds > 0) { cycleTimer() }
+                        aspectButton(size: dim)
+                        iconButton(system: "gearshape", size: dim, active: false) { showOptions = true }
+                        iconButton(system: camera.lastWarnings.isEmpty
+                                        ? "info.circle" : "exclamationmark.triangle.fill",
+                                   size: dim, active: !camera.lastWarnings.isEmpty) { showParameters = true }
 
-                    Spacer(minLength: 8)
+                        Rectangle()
+                            .fill(Color.white.opacity(0.18))
+                            .frame(width: 22, height: 1)
+                            .padding(.vertical, 2)
 
-                    // 下段：拍摄动作
-                    VStack(spacing: 12) {
-                        VStack(spacing: 8) {
-                            ForEach(LensKey.allCases) { compactLensButton($0) }
-                        }
-                        .padding(.vertical, 8)
-                        .padding(.horizontal, 6)
-                        .background(.black.opacity(0.28), in: Capsule())
+                        ForEach(LensKey.allCases) { compactLensButton($0, size: dim - 4) }
 
-                        shutterButton
-                        sceneGridButton
-                        thumbnailButton
+                        sizedShutterButton(84)
+                        sceneGridButton(size: dim + 6)
+                        thumbnailButton(size: dim + 6)
                     }
+                    .frame(maxHeight: .infinity, alignment: .center)
                 }
-                .padding(.bottom, bottomInset)
-                .padding(.trailing, sideInset)
             }
+            .padding(.vertical, bottomInset)
+            .padding(.trailing, sideInset)
         }
     }
 
     /// 纯图标圆纽：只有图标会转（跟随窗口），没有文字需要「额外反向旋转」
-    private func iconButton(system: String, active: Bool,
+    private func iconButton(system: String, size: CGFloat, active: Bool,
                             action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: system)
-                .font(.system(size: 18, weight: .medium))
+                .font(.system(size: size * 0.41, weight: .medium))
                 .foregroundStyle(active ? Color.yellow : Color.white)
-                .frame(width: 44, height: 44)
+                .frame(width: size, height: size)
                 .contentShape(Circle())
         }
         .accessibilityLabel(system)
     }
 
-    private var aspectButton: some View {
+    private func aspectButton(size: CGFloat) -> some View {
         Button { showAspectPicker = true } label: {
-            // 用比例文字做图标：44pt 圆内只有两个字符，转屏后与图标同向，
+            // 用比例文字做图标：圆内只有三两个字符，转屏后与图标同向，
             // 不会出现「一行中文横过来」的别扭感
             Text(camera.aspectRatio.rawValue)
-                .font(.system(size: 13, weight: .semibold, design: .rounded))
+                .font(.system(size: size * 0.30, weight: .semibold, design: .rounded))
                 .foregroundStyle(camera.aspectRatio != .fourThree ? Color.yellow : Color.white)
-                .frame(width: 44, height: 44)
+                .frame(width: size, height: size)
                 .contentShape(Circle())
         }
         .accessibilityLabel("照片比例")
     }
 
-    private func compactLensButton(_ key: LensKey) -> some View {
+    private func compactLensButton(_ key: LensKey, size: CGFloat) -> some View {
         let active = camera.activeLens == key
         return Button { selectLens(key) } label: {
             Text(shortLensLabel(key))
-                .font(.subheadline.weight(.semibold))
+                .font(.system(size: size * 0.34, weight: .semibold))
                 .foregroundStyle(active ? Color.yellow : Color.white)
-                .frame(width: 40, height: 40)
+                .frame(width: size, height: size)
                 .background(active ? Color.black.opacity(0.55) : Color.clear, in: Circle())
                 .contentShape(Circle())
         }
