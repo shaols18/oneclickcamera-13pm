@@ -872,7 +872,7 @@ struct ContentView: View {
                         .cornerRadius(size * 0.16)
                 } else {
                     Image(systemName: "photo")
-                        .font(.system(size: size * 0.4))
+                        .font(.system(size: size * 0.42))
                         .foregroundStyle(.white)
                 }
             }
@@ -883,7 +883,7 @@ struct ContentView: View {
     private func sceneGridButton(size: CGFloat) -> some View {
         Button { showScenePicker = true } label: {
             Image(systemName: "square.grid.2x2.fill")
-                .font(.system(size: size * 0.38))
+                .font(.system(size: size * 0.42))
                 .foregroundStyle(.white)
                 .frame(width: size, height: size)
                 .background(.black.opacity(0.4), in: Circle())
@@ -913,18 +913,19 @@ struct ContentView: View {
     private var topControlBar: some View {
         GeometryReader { _ in
             VStack {
-                HStack(spacing: 10) {
-                    iconButton(system: flashIcon(), size: 40,
+                HStack(spacing: 18) {
+                    iconButton(system: flashIcon(), size: 52,
                                active: camera.flashMode != .off) { cycleFlash() }
-                    aspectButton(size: 40)
-                    iconButton(system: "timer", size: 40,
+                    aspectButton(size: 52)
+                    iconButton(system: "timer", size: 52,
                                active: camera.timerSeconds > 0) { showTimerPicker = true }
-                    iconButton(system: "gearshape", size: 40, active: false) { showOptions = true }
+                    iconButton(system: "gearshape", size: 52, active: false) { showOptions = true }
                     iconButton(system: camera.lastWarnings.isEmpty
                                     ? "info.circle" : "exclamationmark.triangle.fill",
-                               size: 40, active: !camera.lastWarnings.isEmpty) { showParameters = true }
+                               size: 52, active: !camera.lastWarnings.isEmpty) { showParameters = true }
                 }
-                .padding(.top, max(windowSafeArea().top, 10))
+                // 状态栏之下再留 22pt，既不贴顶也不贴取景画面
+                .padding(.top, max(windowSafeArea().top, 10) + 22)
                 Spacer(minLength: 0)
             }
         }
@@ -936,20 +937,20 @@ struct ContentView: View {
         GeometryReader { _ in
             VStack {
                 Spacer(minLength: 0)
-                VStack(spacing: 8) {
-                    HStack(spacing: 12) {
-                        ForEach(LensKey.allCases) { compactLensButton($0, size: 34) }
+                VStack(spacing: 6) {
+                    HStack(spacing: 24) {
+                        ForEach(LensKey.allCases) { compactLensButton($0, size: 40) }
                     }
                     HStack {
-                        thumbnailButton(size: 44)
-                            .frame(width: 70, alignment: .leading)
+                        thumbnailButton(size: 50)
+                            .frame(width: 76, alignment: .leading)
                         Spacer(minLength: 0)
-                        sizedShutterButton(72)
+                        sizedShutterButton(78)
                         Spacer(minLength: 0)
-                        sceneGridButton(size: 44)
-                            .frame(width: 70, alignment: .trailing)
+                        sceneGridButton(size: 50)
+                            .frame(width: 76, alignment: .trailing)
                     }
-                    .padding(.horizontal, 18)
+                    .padding(.horizontal, 16)
                 }
                 .padding(.bottom, max(windowSafeArea().bottom, 10))
             }
@@ -961,7 +962,7 @@ struct ContentView: View {
                             action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: system)
-                .font(.system(size: size * 0.41, weight: .medium))
+                .font(.system(size: size * 0.48, weight: .medium))
                 .foregroundStyle(active ? Color.yellow : Color.white)
                 .frame(width: size, height: size)
                 .contentShape(Circle())
@@ -991,11 +992,11 @@ struct ContentView: View {
 
         return Button { showAspectPicker = true } label: {
             ZStack {
-                RoundedRectangle(cornerRadius: 3)
-                    .stroke(tint.opacity(active ? 0.95 : 0.75), lineWidth: 1.4)
+                RoundedRectangle(cornerRadius: 4)
+                    .stroke(tint.opacity(active ? 0.95 : 0.75), lineWidth: 1.6)
                     .frame(width: boxW, height: boxH)
                 Text(camera.aspectRatio.rawValue)
-                    .font(.system(size: size * 0.235, weight: .semibold, design: .rounded))
+                    .font(.system(size: size * 0.30, weight: .semibold, design: .rounded))
                     .foregroundStyle(tint)
             }
             .frame(width: size, height: size)
@@ -1008,7 +1009,7 @@ struct ContentView: View {
         let active = camera.activeLens == key
         return Button { selectLens(key) } label: {
             Text(shortLensLabel(key))
-                .font(.system(size: size * 0.34, weight: .semibold))
+                .font(.system(size: size * 0.45, weight: .semibold))
                 .foregroundStyle(active ? Color.yellow : Color.white)
                 .frame(width: size, height: size)
                 .background(active ? Color.black.opacity(0.55) : Color.clear, in: Circle())
