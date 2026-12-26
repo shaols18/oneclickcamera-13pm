@@ -145,10 +145,20 @@ final class CameraPreviewContainer: UIView {
 
         // 画幅外纯黑边：整个对角正方形挖掉传感器预览区。
         // 覆盖到可见区之外，转到任意角度都不会漏出背景色。
+        //
+        // 关键：容器 bounds 以中心为原点（origin = -half），所以 CAShapeLayer 必须
+        // 用 bounds + position = .zero 建立「局部坐标 == 容器中心坐标」；
+        // 绝不能写 layer.frame = big——frame 会把 bounds.origin 留在 (0,0)、
+        // position 设为 big 中心 (0,0)，导致路径整体被偏移 (-half,-half)，
+        // v0.9.7 的左上角纯黑象限就是这么来的（同时把网格推到了屏幕外）。
         let big = CGRect(x: -half, y: -half, width: half * 2, height: half * 2)
+        func alignCenterOrigin(_ l: CAShapeLayer) {
+            l.bounds = big
+            l.position = .zero
+        }
         let barPath = UIBezierPath(rect: big)
         barPath.append(UIBezierPath(rect: f))
-        barLayer.frame = big
+        alignCenterOrigin(barLayer)
         barLayer.path = barPath.cgPath
 
         // 预览区内、成片区外的压暗（16:9 / 1:1 生效；4:3 两者重合不画）
@@ -156,7 +166,7 @@ final class CameraPreviewContainer: UIView {
         if c.width < s.width - 1 || c.height < s.height - 1 {
             let dp = UIBezierPath(rect: f)
             dp.append(UIBezierPath(roundedRect: cr, cornerRadius: 12))
-            dimLayer.frame = big
+            alignCenterOrigin(dimLayer)
             dimLayer.path = dp.cgPath
             dimLayer.isHidden = false
         } else {
@@ -177,7 +187,7 @@ final class CameraPreviewContainer: UIView {
                 p.addLine(to: CGPoint(x: gw, y: y))
             }
             gridLayer.path = p.cgPath
-            gridLayer.frame = big
+            alignCenterOrigin(gridLayer)
         }
 
         CATransaction.commit()
@@ -885,11 +895,23 @@ struct ContentView: View {
 
     // MARK: - 控件（横竖屏共用两套锚边，随窗口一起原地旋转）
 
+    /// 外层 `.ignoresSafeArea()` 会让内部 GeometryReader 的 safeAreaInsets 归零，
+    /// 所以状态栏/ Home 指示器的避让必须从真实窗口读取，否则顶部按钮会压在状态栏时钟上。
+    private func windowSafeArea() -> UIEdgeInsets {
+        MainActor.assumeIsolated {
+            UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+                .first { $0.isKeyWindow }?.safeAreaInsets
+                ?? UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0)
+        }
+    }
+
     /// 顶部黑边：低频设置项（闪光、比例、定时、设置、参数）。
     /// 竖屏时横排贴在屏幕顶部黑边；横屏时随窗口转到一侧，变成竖排一列，
     /// 始终落在 177pt 宽的黑边内，不压在取景画面上。
     private var topControlBar: some View {
-        GeometryReader { g in
+        GeometryReader { _ in
             VStack {
                 HStack(spacing: 10) {
                     iconButton(system: flashIcon(), size: 40,
@@ -902,7 +924,7 @@ struct ContentView: View {
                                     ? "info.circle" : "exclamationmark.triangle.fill",
                                size: 40, active: !camera.lastWarnings.isEmpty) { showParameters = true }
                 }
-                .padding(.top, max(g.safeAreaInsets.top, 10))
+                .padding(.top, max(windowSafeArea().top, 10))
                 Spacer(minLength: 0)
             }
         }
@@ -911,7 +933,7 @@ struct ContentView: View {
     /// 底部黑边：高频拍摄项（镜头档位、相册、快门、场景入口）。
     /// 竖屏时贴在屏幕底部黑边；横屏时随窗口转到另一侧，仍在黑边内。
     private var bottomControlBar: some View {
-        GeometryReader { g in
+        GeometryReader { _ in
             VStack {
                 Spacer(minLength: 0)
                 VStack(spacing: 8) {
@@ -929,7 +951,7 @@ struct ContentView: View {
                     }
                     .padding(.horizontal, 18)
                 }
-                .padding(.bottom, max(g.safeAreaInsets.bottom, 10))
+                .padding(.bottom, max(windowSafeArea().bottom, 10))
             }
         }
     }
