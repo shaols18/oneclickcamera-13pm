@@ -1023,16 +1023,38 @@ struct ContentView: View {
     }
 
     private func aspectButton(size: CGFloat) -> some View {
-        Button { showAspectPicker = true } label: {
-            // 用比例文字做图标：圆内只有三两个字符，转屏后与图标同向，
-            // 不会出现「一行中文横过来」的别扭感
-            Text(camera.aspectRatio.rawValue)
-                .font(.system(size: size * 0.30, weight: .semibold, design: .rounded))
-                .foregroundStyle(camera.aspectRatio != .fourThree ? Color.yellow : Color.white)
-                .frame(width: size, height: size)
-                .contentShape(Circle())
+        // 形态：一个按当前比例画出来的小外框，框内写当选值。
+        // 这样一眼同时得到两件事——「形状对不对」和「数字多少」，
+        // 又不需要在按钮旁边再挂一行解释文字。
+        // 框本身随比例变形（4:3 偏方、16:9 偏宽、1:1 正方），
+        // 不是默认 4:3 时描边与文字变黄，表示已改动。
+        let ratio: CGFloat = {
+            switch camera.aspectRatio {
+            case .fourThree:   return 4.0 / 3.0
+            case .sixteenNine: return 16.0 / 9.0
+            case .square:      return 1.0
+            }
+        }()
+        let active = camera.aspectRatio != .fourThree
+        let tint = active ? Color.yellow : Color.white
+        // 外框最大边占按钮的 62%，另一边按比例收缩
+        let maxEdge = size * 0.62
+        let boxW = ratio >= 1 ? maxEdge : maxEdge * ratio
+        let boxH = ratio >= 1 ? maxEdge / ratio : maxEdge
+
+        return Button { showAspectPicker = true } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 3)
+                    .stroke(tint.opacity(active ? 0.95 : 0.75), lineWidth: 1.4)
+                    .frame(width: boxW, height: boxH)
+                Text(camera.aspectRatio.rawValue)
+                    .font(.system(size: size * 0.235, weight: .semibold, design: .rounded))
+                    .foregroundStyle(tint)
+            }
+            .frame(width: size, height: size)
+            .contentShape(Circle())
         }
-        .accessibilityLabel("照片比例")
+        .accessibilityLabel("照片比例 \(camera.aspectRatio.rawValue)")
     }
 
     private func compactLensButton(_ key: LensKey, size: CGFloat) -> some View {
