@@ -92,7 +92,13 @@ final class RotationBridge: ObservableObject {
             container.setCounterTransform(angle: -delta)
         }, completion: { [weak self] _ in
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.finishCompensation() }
+                MainActor.assumeIsolated {
+                    // 转场被取消（用户转到一半又转回去）时不能转置宽高：
+                    // 此时界面方向没变，previewLayer 仍应保持原形状。
+                    let cancelled = coordinator.isCancelled
+                    let quarter = abs(abs(delta) - .pi / 2) < 0.2
+                    self?.finishCompensation(quarterTurn: quarter && !cancelled)
+                }
             }
         })
     }
@@ -117,19 +123,22 @@ final class RotationBridge: ObservableObject {
                            options: [.curveEaseInOut, .beginFromCurrentState]) {
                 container.setCounterTransform(angle: -delta)
             } completion: { _ in
-                MainActor.assumeIsolated { self.finishCompensation() }
+                MainActor.assumeIsolated {
+                    let quarter = abs(abs(delta) - .pi / 2) < 0.2
+                    self.finishCompensation(quarterTurn: quarter)
+                }
             }
         }
     }
 
     // MARK: - 归位
 
-    private func finishCompensation() {
+    private func finishCompensation(quarterTurn: Bool) {
         guard isTransitioning else { return }
         // 容器归零与连接角切换在同一帧完成（禁动画），净旋转变化为 0，画面不跳
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        previewContainer?.finishCounterRotation()
+        previewContainer?.finishCounterRotation(quarterTurn: quarterTurn)
         camera?.commitPreviewRotationAfterTransition()
         CATransaction.commit()
         isTransitioning = false

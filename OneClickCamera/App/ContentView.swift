@@ -31,10 +31,27 @@ final class PreviewClippingView: UIView {
 
 final class CameraPreviewContainer: UIView {
     private let previewLayer: AVCaptureVideoPreviewLayer
+    /// previewLayer 尺寸（= CameraGeometry.previewLayerRect.size）
     private var targetSize: CGSize = .zero
-    private var didInitialLayout = false
+    /// 有效画幅尺寸（= CameraGeometry.cropRect.size），用于画四周遮罩
+    private var targetCrop: CGSize = .zero
+    /// 有效画幅四周的暗色遮罩，顺序：上、下、左、右
+    private let shadeLayers: [CALayer] = (0..<4).map { _ in CALayer() }
+    /// 三分构图网格。必须与遮罩同处容器内：它标注的是「有效画幅」，
+    /// 而画幅在转场中是静止的，若留在 SwiftUI 层就会随屏幕正转而错位。
+    private let gridLayer = CAShapeLayer()
     private var normalSize: CGSize = .zero
-    var normalScreenSize: CGSize { normalSize }
+    /// 转场进行中：冻结一切几何，避免与反旋叠加产生「打开」动作
+    private var geometryFrozen = false
+    /// 是否显示构图网格（由 SwiftUI 侧注入）
+    var showsGrid: Bool = true {
+        didSet {
+            guard showsGrid != oldValue else { return }
+            gridLayer.isHidden = !showsGrid
+            // 从隐藏切回显示时 path 可能已过期（隐藏期间没有重算），补一次
+            if showsGrid { updateLayerFrames() }
+        }
+    }
     var onWindowAttach: (() -> Void)?
 
     init(previewLayer: AVCaptureVideoPreviewLayer) {
@@ -43,11 +60,26 @@ final class CameraPreviewContainer: UIView {
         backgroundColor = .black
         previewLayer.videoGravity = .resizeAspectFill
         layer.addSublayer(previewLayer)
+
+        // 遮罩必须放在容器内部，与 previewLayer 同处一个坐标系：
+        // 转场时容器整体反向旋转，遮罩与画面一起保持世界坐标静止，两者严格对齐。
+        // 若把遮罩留在 SwiftUI 层（AspectMask），它会跟着屏幕正转，
+        // 而画面在反旋——旋转途中就会有一道斜的黑边扫过画面中央，
+        // 这正是用户看到的「上下打开 / 左右打开」的另一半。
+        for s in shadeLayers {
+            s.backgroundColor = UIColor.black.withAlphaComponent(0.55).cgColor
+            layer.addSublayer(s)
+        }
+
+        gridLayer.fillColor = nil
+        gridLayer.strokeColor = UIColor.white.withAlphaComponent(0.26).cgColor
+        gridLayer.lineWidth = 0.7
+        layer.addSublayer(gridLayer)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    /// bounds 以中心为原点，center 固定，frame 自动等于中心对齐的 size×size，1:1 不缩放
+    /// bounds 以中心为原点：center 固定，frame 自动等于中心对齐的 size，1:1 不缩放
     private func applyCenterBasedSize(_ size: CGSize) {
         let s = CGSize(width: max(size.width, 1), height: max(size.height, 1))
         let r = CGRect(x: -s.width / 2, y: -s.height / 2, width: s.width, height: s.height)
@@ -56,57 +88,123 @@ final class CameraPreviewContainer: UIView {
     }
 
     func setScreenSize(_ size: CGSize) {
-        normalSize = size
-        applyCenterBasedSize(size)
-        updateLayerFrame()
-    }
-
-    func update(size: CGSize) {
-        guard targetSize != size else { return }
-        targetSize = size
-        updateLayerFrame()
-    }
-
-    private func updateLayerFrame() {
-        let s = (targetSize.width > 1 && targetSize.height > 1) ? targetSize : bounds.size
-        // 与 CameraGeometry.previewLayerRect 同尺寸，但在中心基准坐标下居中
-        let f = CGRect(x: -s.width / 2, y: -s.height / 2, width: s.width, height: s.height)
-        guard previewLayer.frame != f else { return }
-        if !didInitialLayout {
-            didInitialLayout = true
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            previewLayer.frame = f
-            CATransaction.commit()
-        } else {
-            previewLayer.frame = f
+        // 转场进行中不改容器尺寸，否则会与反旋叠加产生「打开」动作
+        if geometryFrozen {
+            normalSize = size
+            return
         }
+        normalSize = size
+        applyCenterBasedSize(boundsSize(for: size))
+        updateLayerFrames()
     }
 
-    /// 转场开始：把容器扩到屏幕对角线（旋转任意角度都能盖满屏幕，不露黑角），
-    /// previewLayer 自身 frame 保持不变，因此可见取景内容在起始瞬间完全不变。
-    func beginCounterRotation() {
-        let s = (normalSize.width > 1 && normalSize.height > 1) ? normalSize : bounds.size
-        let d = hypot(s.width, s.height)
+    /// 容器边长取屏幕对角线，做成正方形。
+    /// 正方形绕中心旋转任意角度都与自身重合，因此转场期间容器始终完整盖住屏幕，
+    /// 无需任何 resize——这是「画面不胀开」的前提。
+    private func boundsSize(for screen: CGSize) -> CGSize {
+        guard screen.width > 1, screen.height > 1 else { return screen }
+        let d = hypot(screen.width, screen.height)
+        return CGSize(width: d, height: d)
+    }
+
+    func update(size: CGSize, crop: CGSize) {
+        guard targetSize != size || targetCrop != crop else { return }
+        // 转场进行中一律丢弃 SwiftUI 推来的几何：此时上层正按新横竖屏重排，
+        // 中途推来的是半成品（一个转场里可能连推多个不同值）。
+        // 若逐帧套用，previewLayer 会随反旋同步被拉伸/缩放，视觉上就是
+        // 用户报的「左右/上下打开」。终值在 finishCounterRotation 里由
+        // 转置旧尺寸直接得出，与 SwiftUI 最终推来的值严格相等。
+        if geometryFrozen { return }
+        targetSize = size
+        targetCrop = crop
+        updateLayerFrames()
+    }
+
+    private func updateLayerFrames() {
+        // 容器本身是对角线正方形（边长远大于屏幕），绝不能拿 bounds.size 当画面尺寸，
+        // 否则 previewLayer 会被铺成正方形、比例全错。几何未就绪时直接不动。
+        guard targetSize.width > 1, targetSize.height > 1 else { return }
+        let s = targetSize
+        let c = (targetCrop.width > 1 && targetCrop.height > 1) ? targetCrop : s
+        // 遮罩要盖到可见区之外。容器是正方形，取边长一半即可完整覆盖；
+        // 首次布局前 bounds 可能还是 0，用画面自身的半对角兜底。
+        let half = max(max(bounds.width, bounds.height) / 2,
+                       hypot(s.width, s.height) / 2)
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        applyCenterBasedSize(CGSize(width: d, height: d))
+
+        // 与 CameraGeometry.previewLayerRect 同尺寸，但在中心基准坐标下居中
+        let f = CGRect(x: -s.width / 2, y: -s.height / 2, width: s.width, height: s.height)
+        if previewLayer.frame != f { previewLayer.frame = f }
+
+        // 有效画幅居中，四周用暗色盖到容器边界之外（由外层 clipsToBounds 收边）
+        let cw = c.width / 2, ch = c.height / 2
+        shadeLayers[0].frame = CGRect(x: -half, y: -half, width: half * 2, height: max(half - ch, 0))
+        shadeLayers[1].frame = CGRect(x: -half, y: ch, width: half * 2, height: max(half - ch, 0))
+        shadeLayers[2].frame = CGRect(x: -half, y: -ch, width: max(half - cw, 0), height: c.height)
+        shadeLayers[3].frame = CGRect(x: cw, y: -ch, width: max(half - cw, 0), height: c.height)
+
+        if !gridLayer.isHidden {
+            let p = UIBezierPath()
+            for i in 1..<3 {
+                let x = -cw + c.width * CGFloat(i) / 3
+                p.move(to: CGPoint(x: x, y: -ch))
+                p.addLine(to: CGPoint(x: x, y: ch))
+                let y = -ch + c.height * CGFloat(i) / 3
+                p.move(to: CGPoint(x: -cw, y: y))
+                p.addLine(to: CGPoint(x: cw, y: y))
+            }
+            gridLayer.path = p.cgPath
+            gridLayer.frame = CGRect(x: -half, y: -half, width: half * 2, height: half * 2)
+        }
+
         CATransaction.commit()
     }
 
-    /// 反向旋转：由转场协调器/兜底动画驱动，动画曲线与系统转场一致，
-    /// 因此这里必须保留隐式动画（不禁用），才能逐帧平滑抵消。
+    /// 转场开始：只打标记。容器自启动起就是对角线正方形，旋转期间始终盖满全屏，
+    /// 无需任何 resize。
+    func beginCounterRotation() {
+        geometryFrozen = true
+    }
+
+    /// 反向旋转：容器已足够大，只需纯旋转。纯旋转不改变尺寸，起止两帧无缩放跳变。
     func setCounterTransform(angle: CGFloat) {
         transform = CGAffineTransform(rotationAngle: angle)
     }
 
-    /// 转场落定：transform 归零 + 尺寸回到实际屏幕，与连接角切换在同一帧完成
-    func finishCounterRotation() {
+    /// 转场落定：transform 归零、画面尺寸转置、连接角切换必须在同一帧同一事务完成，
+    /// 净旋转变化为 0，画面才不跳。
+    ///
+    /// 为什么尺寸可以直接转置：`previewLayerRect = cropRect / sensorFraction`，
+    /// 而 90° 旋转会让 cropRect 与 sensorFraction 的分量同时互换，两次互换相抵，
+    /// 结果恰是原宽高的互换。已逐项验算（428×926 屏幕）：
+    ///   4:3  竖 428×570.67 → 横 570.67×428
+    ///   16:9 竖 570.67×761.33 → 横 761.33×570.67
+    ///   1:1  竖 428×428 → 横 428×428（不需要转置）
+    /// 转置后视频按 resizeAspectFill 铺进新矩形时，视频比例与新矩形比例一致，
+    /// **缩放系数保持 1**，所以画面不会放大或缩小，只是换了一个朝向的裁切窗口。
+    ///
+    /// 为什么必须"瞬切"而不是平滑变形：画幅从竖条变横条时，aspectFill 的铺满
+    /// 系数会随中间形状连续变化（半途接近正方形时会被放大约 1.33 倍），
+    /// 任何渐变都会表现为一次可见的缩放。原生相机也是在一次转动里完成换形，
+    /// 靠旋转本身的运动掩盖这一帧，因此这里同样用同帧原子切换。
+    /// - Parameter quarterTurn: 是否发生了 90°/270° 转动（180° 与取消转场均不转置）
+    func finishCounterRotation(quarterTurn: Bool) {
         if let s = superview?.bounds.size, s.width > 1, s.height > 1 { normalSize = s }
+        geometryFrozen = false
+
+        if quarterTurn, targetSize.width > 1, targetSize.height > 1 {
+            targetSize = CGSize(width: targetSize.height, height: targetSize.width)
+            targetCrop = CGSize(width: targetCrop.height, height: targetCrop.width)
+        }
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         transform = .identity
-        applyCenterBasedSize(normalSize)
+        // 容器始终是对角线正方形：横竖屏的 hypot 相同，尺寸前后完全一致，无 resize
+        applyCenterBasedSize(boundsSize(for: normalSize))
+        updateLayerFrames()
         CATransaction.commit()
     }
 
@@ -119,19 +217,22 @@ final class CameraPreviewContainer: UIView {
 struct PreviewView: UIViewRepresentable {
     let layer: AVCaptureVideoPreviewLayer
     let geometry: CameraGeometry
+    var showsGrid: Bool = true
     var onWindowAttach: (() -> Void)?
 
     func makeUIView(context: Context) -> PreviewClippingView {
         let v = PreviewClippingView(previewLayer: layer)
         v.spinView.onWindowAttach = onWindowAttach
-        v.spinView.update(size: geometry.previewLayerRect.size)
+        v.spinView.showsGrid = showsGrid
+        v.spinView.update(size: geometry.previewLayerRect.size, crop: geometry.cropRect.size)
         RotationBridge.shared.previewContainer = v.spinView
         return v
     }
 
     func updateUIView(_ uiView: PreviewClippingView, context: Context) {
         uiView.spinView.onWindowAttach = onWindowAttach
-        uiView.spinView.update(size: geometry.previewLayerRect.size)
+        uiView.spinView.showsGrid = showsGrid
+        uiView.spinView.update(size: geometry.previewLayerRect.size, crop: geometry.cropRect.size)
         RotationBridge.shared.previewContainer = uiView.spinView
     }
 }
@@ -394,46 +495,10 @@ struct VerticalEVSlider: View {
 }
 
 // MARK: - 构图辅助
-
-struct GridOverlay: View {
-    let rect: CGRect
-    var body: some View {
-        Path { p in
-            for i in 1..<3 {
-                let x = rect.minX + rect.width * CGFloat(i) / 3
-                p.move(to: CGPoint(x: x, y: rect.minY))
-                p.addLine(to: CGPoint(x: x, y: rect.maxY))
-                let y = rect.minY + rect.height * CGFloat(i) / 3
-                p.move(to: CGPoint(x: rect.minX, y: y))
-                p.addLine(to: CGPoint(x: rect.maxX, y: y))
-            }
-        }
-        .stroke(Color.white.opacity(0.26), lineWidth: 0.7)
-        .allowsHitTesting(false)
-    }
-}
-
-struct AspectMask: View {
-    let geometry: CameraGeometry
-    var body: some View {
-        GeometryReader { g in
-            let w = g.size.width
-            let h = g.size.height
-            let c = geometry.cropRect
-            let shade = Color.black.opacity(0.55)
-            VStack(spacing: 0) {
-                shade.frame(height: max(c.minY, 0))
-                HStack(spacing: 0) {
-                    shade.frame(width: max(c.minX, 0))
-                    Color.clear.frame(width: c.width, height: c.height)
-                    shade.frame(width: max(w - c.maxX, 0))
-                }
-                shade.frame(height: max(h - c.maxY, 0))
-            }
-        }
-        .allowsHitTesting(false)
-    }
-}
+//
+// 三分网格与画幅遮罩已移到 CameraPreviewContainer 内部用 CALayer 绘制：
+// 它们标注的是「有效画幅」，而画幅在旋转转场中是静止的，必须与预览画面
+// 同处一个坐标系并一起反向旋转，否则会随屏幕正转而与画面错位。
 
 @MainActor
 final class LevelSensor: ObservableObject {
@@ -517,7 +582,7 @@ struct ContentView: View {
                     .frame(width: 1, height: 1)
                     .allowsHitTesting(false)
 
-                PreviewView(layer: camera.previewLayer, geometry: geom,
+                PreviewView(layer: camera.previewLayer, geometry: geom, showsGrid: showGrid,
                             onWindowAttach: { camera.attachRotationObserver() })
                     .ignoresSafeArea()
 
@@ -566,8 +631,9 @@ struct ContentView: View {
                         .ignoresSafeArea()
                 }
 
-                if showGrid { GridOverlay(rect: geom.cropRect) }
-                AspectMask(geometry: geom)
+                // 网格与画幅遮罩都在预览容器内部绘制（见 CameraPreviewContainer），
+                // 它们标注的是「静止的画面」，必须与画面同处一个坐标系，
+                // 否则转场时会随屏幕正转而与画面错位，正是「打开」感的一半来源。
 
                 // 对焦框 + 旁边调亮滑条：按有效画幅动态约束，横竖屏都不越界
                 if let pt = camera.focusIndicator {
