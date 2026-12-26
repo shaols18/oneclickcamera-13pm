@@ -575,7 +575,6 @@ struct ContentView: View {
                                       aspect: camera.aspectRatio,
                                       isLandscape: isLandscape,
                                       sensorIsPortrait: camera.orientation.sensorIsPortrait)
-            let notchOnRight = camera.orientation.notchOnRight
             ZStack {
                 // 透明锚点：等 SwiftUI 上窗后把旋转探测 VC 挂到窗口
                 RotationProbeInstaller()
@@ -612,24 +611,15 @@ struct ContentView: View {
                 )
                 .ignoresSafeArea()
 
-                // 渐变只压右侧控件区，便于横握拇指操作
-                if isLandscape {
-                    HStack(spacing: 0) {
-                        Spacer()
-                        LinearGradient(colors: [.clear, .black.opacity(0.62)],
-                                       startPoint: .leading, endPoint: .trailing)
-                            .frame(width: 160)
-                    }
+                // 底部渐变压暗控件区。
+                // v0.9.5：不再按横竖屏切换成「右侧渐变」——控件布局只有一套，
+                // 渐变也必须只有一套，否则转屏瞬间明暗跳变就是用户看到的「闪动」。
+                LinearGradient(colors: [.clear, .black.opacity(0.72)],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: 220)
+                    .frame(maxHeight: .infinity, alignment: .bottom)
                     .allowsHitTesting(false)
                     .ignoresSafeArea()
-                } else {
-                    LinearGradient(colors: [.clear, .black.opacity(0.72)],
-                                   startPoint: .top, endPoint: .bottom)
-                        .frame(height: 220)
-                        .frame(maxHeight: .infinity, alignment: .bottom)
-                        .allowsHitTesting(false)
-                        .ignoresSafeArea()
-                }
 
                 // 网格与画幅遮罩都在预览容器内部绘制（见 CameraPreviewContainer），
                 // 它们标注的是「静止的画面」，必须与画面同处一个坐标系，
@@ -705,11 +695,14 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
 
-                if isLandscape {
-                    landscapeControls(notchOnRight: notchOnRight)
-                } else {
-                    portraitControls
-                }
+                // v0.9.5：横竖屏共用同一套底部控件。
+                // 系统转屏时会把整个窗口（连同 SwiftUI 坐标系）一起旋转动画，
+                // 单一布局会跟着一起转：按键相对机身的位置不变、图标随之转 90°，
+                // 这就是 iPhone / 三星原生相机的「原地旋转」。此前按 isLandscape
+                // 在「底部三段」和「右侧一列」之间整体换树，换树没有过渡动画，
+                // 且换树时刻由相机方向状态决定、与窗口旋转动画不同步，于是
+                // 按键整组跳到另一侧、边缘明暗同时跳变（闪动）。
+                bottomControls
             }
             .onAppear {
                 level.syncOrientation()
@@ -841,11 +834,18 @@ struct ContentView: View {
 
     private var shutterButton: some View { sizedShutterButton(84) }
 
-    // MARK: - 竖屏布局（顶部完全留给取景，控件全部收到底部并避让 home 指示条）
+    // MARK: - 底部控件（横竖屏共用同一套，随窗口一起整体旋转）
 
-    private var portraitControls: some View {
+    /// 唯一一套控件布局，锚定在窗口的「底边」。
+    ///
+    /// 系统转屏时窗口连同坐标系整体旋转，底边在机身上仍是同一条短边：
+    /// 按键相对机身的位置不变、图标跟着转 90°，即「原地旋转、不位移」。
+    /// 宽度上限 560：竖屏撑满（两侧各留 22），横屏居中留出两侧刘海安全区
+    /// （428 高的横屏两侧各余约 180，远大于刘海 59），无需再按方向单独避让。
+    private var bottomControls: some View {
         GeometryReader { g in
             let bottomInset = max(g.safeAreaInsets.bottom, 16)
+            let sideInset = max(max(g.safeAreaInsets.leading, g.safeAreaInsets.trailing), 22)
             VStack(spacing: 10) {
                 HStack(spacing: 8) {
                     toolButton(title: flashTitle(), system: flashIcon(), active: camera.flashMode != .off) {
@@ -873,63 +873,11 @@ struct ContentView: View {
                     sceneGridButton
                         .frame(width: 76, alignment: .trailing)
                 }
-                .padding(.horizontal, 22)
             }
+            .frame(maxWidth: 560)
             .padding(.bottom, bottomInset)
+            .padding(.horizontal, sideInset)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-        }
-    }
-
-    // MARK: - 横屏布局（功能键统一放右侧，醒目易按；刘海在右时上下避让）
-
-    private func landscapeControls(notchOnRight: Bool) -> some View {
-        GeometryReader { g in
-            let topInset = max(g.safeAreaInsets.top, 10)
-            let bottomInset = max(g.safeAreaInsets.bottom, 10)
-            let sideInset = max(g.safeAreaInsets.trailing, 14)
-            VStack(spacing: 0) {
-                if notchOnRight {
-                    // 刘海/灵动岛在右边中央：右侧上下两段排布，中段留空
-                    VStack(spacing: 6) {
-                        HStack(spacing: 6) {
-                            settingsButton
-                            infoButton
-                            sceneGridButton
-                        }
-                        VStack(spacing: 6) {
-                            ForEach(LensKey.allCases) { compactLensButton($0, size: 34) }
-                        }
-                    }
-                    Spacer(minLength: 56)
-                    VStack(spacing: 6) {
-                        sizedShutterButton(76)
-                        landscapeToolRow
-                        thumbnailButton
-                    }
-                } else {
-                    VStack(spacing: 6) {
-                        HStack(spacing: 6) {
-                            settingsButton
-                            infoButton
-                            sceneGridButton
-                        }
-                        Spacer(minLength: 4)
-                        VStack(spacing: 6) {
-                            ForEach(LensKey.allCases) { compactLensButton($0, size: 40) }
-                        }
-                        Spacer(minLength: 4)
-                        sizedShutterButton(84)
-                        Spacer(minLength: 4)
-                        landscapeToolRow
-                        Spacer(minLength: 4)
-                        thumbnailButton
-                    }
-                }
-            }
-            .padding(.top, topInset)
-            .padding(.bottom, bottomInset)
-            .padding(.trailing, sideInset)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .trailing)
         }
     }
 
@@ -941,49 +889,6 @@ struct ContentView: View {
         )
         .frame(width: size, height: size)
         .accessibilityLabel("一键拍照，长按连拍")
-    }
-
-    private func compactLensButton(_ key: LensKey, size: CGFloat) -> some View {
-        let active = camera.activeLens == key
-        return Button { selectLens(key) } label: {
-            Text(shortLensLabel(key))
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(active ? .yellow : .white)
-                .frame(width: size, height: size)
-                .background(active ? Color.black.opacity(0.68) : Color.black.opacity(0.48), in: Circle())
-                .overlay(Circle().stroke(active ? Color.yellow.opacity(0.85) : Color.white.opacity(0.2),
-                                         lineWidth: active ? 1.4 : 0.8))
-        }
-        .accessibilityLabel(key.label)
-    }
-
-    private var landscapeToolRow: some View {
-        HStack(spacing: 6) {
-            Button { cycleFlash() } label: {
-                Image(systemName: flashIcon())
-                    .font(.caption)
-                    .foregroundStyle(camera.flashMode != .off ? .yellow : .white)
-                    .frame(width: 32, height: 28)
-                    .background(.black.opacity(0.45), in: Capsule())
-            }
-            .accessibilityLabel("闪光灯")
-            Button { cycleTimer() } label: {
-                Image(systemName: "timer")
-                    .font(.caption)
-                    .foregroundStyle(camera.timerSeconds > 0 ? .yellow : .white)
-                    .frame(width: 32, height: 28)
-                    .background(.black.opacity(0.45), in: Capsule())
-            }
-            .accessibilityLabel("定时")
-            Button { showAspectPicker = true } label: {
-                Text(camera.aspectRatio.rawValue)
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(camera.aspectRatio != .fourThree ? .yellow : .white)
-                    .frame(width: 42, height: 28)
-                    .background(.black.opacity(0.45), in: Capsule())
-            }
-            .accessibilityLabel("照片比例")
-        }
     }
 
     // MARK: - 提示与小工具
