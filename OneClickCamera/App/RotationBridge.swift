@@ -27,6 +27,13 @@ final class RotationBridge: ObservableObject {
     /// 预览容器直接读这个值，不需要走 SwiftUI 依赖系统。
     private(set) var isTransitioning = false
 
+    /// v0.10.3：控件层需要施加的旋转角（弧度）= -系统给 root.view 的 transform 角。
+    /// 系统的旋转会让普通 UI 相对世界正立；控件层抵消它之后就随机身一起转，
+    /// 于是按钮留在机身原地、字体跟机身转 90°，与原生相机横屏一致。
+    @Published private(set) var controlAngle: Double = 0
+    /// root.view 当前 transform 角（targetTransform 是绝对目标值，不是增量）
+    private var systemAngle: CGFloat = 0
+
     private var probe: RotationProbeController?
     private weak var hostWindow: UIWindow?
     private var lastOrientation: UIInterfaceOrientation = .portrait
@@ -41,6 +48,10 @@ final class RotationBridge: ObservableObject {
         guard hostWindow !== window else { return }
         hostWindow = window
         lastOrientation = currentOrientation()
+        if let t = window.rootViewController?.view.transform {
+            systemAngle = atan2(t.b, t.a)
+            controlAngle = -Double(systemAngle)
+        }
 
         if observer == nil {
             observer = NotificationCenter.default.addObserver(
@@ -80,16 +91,31 @@ final class RotationBridge: ObservableObject {
     func handleWillTransition(coordinator: UIViewControllerTransitionCoordinator) {
         guard !isTransitioning else { return }
         let t = coordinator.targetTransform
-        let delta = atan2(t.b, t.a)
-        guard abs(delta) > 0.01 else { return }
+        // targetTransform 是「转场结束后的绝对 transform」，不是增量。
+        // 横→竖时它回到 identity(0°)，若直接拿它当 delta 会得到 0，
+        // 于是整个补偿被跳过：画面跟着机身转 90° 并露出转角黑边（v0.9~v0.10.2 的病根）。
+        let target = atan2(t.b, t.a)
+        let delta = target - systemAngle
+        guard abs(delta) > 0.01 else {
+            systemAngle = target
+            controlAngle = -Double(target)
+            return
+        }
         guard let container = previewContainer else { return }
 
         isTransitioning = true
         camera?.freezePreviewRotation()
         container.beginCounterRotation()
 
-        coordinator.animate(alongsideTransition: { _ in
+        coordinator.animate(alongsideTransition: { [self] _ in
+            // 预览：转场中反向抵消系统的增量旋转，落定时归零 + 切连接角 → 画面相对世界不动
             container.setCounterTransform(angle: -delta)
+            // 控件：抵消系统的绝对 transform → 控件相对机身不动、字体跟机身转 90°
+            MainActor.assumeIsolated {
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    self.controlAngle = -Double(target)
+                }
+            }
         }, completion: { [weak self] context in
             // 关键：只能读 completion 传进来的 `context`，绝不能再碰外层的 `coordinator`。
             // 系统在这次回调返回后即开始回收转场上下文，之后再对它发消息就是野指针。
@@ -104,7 +130,8 @@ final class RotationBridge: ObservableObject {
             let cancelled = context.isCancelled
             let quarter = abs(abs(delta) - .pi / 2) < 0.2
             MainActor.assumeIsolated {
-                self?.finishCompensation(quarterTurn: quarter && !cancelled)
+                self?.finishCompensation(quarterTurn: quarter && !cancelled,
+                                         finalSystemAngle: cancelled ? self?.systemAngle ?? 0 : target)
             }
         })
     }
@@ -119,7 +146,8 @@ final class RotationBridge: ObservableObject {
             self.lastOrientation = new
             guard !self.isTransitioning, let container = self.previewContainer else { return }
 
-            let delta = Self.angle(for: new) - Self.angle(for: old)
+            let target = Self.angle(for: new)
+            let delta = target - self.systemAngle
             guard abs(delta) > 0.01 else { return }
 
             self.isTransitioning = true
@@ -131,15 +159,18 @@ final class RotationBridge: ObservableObject {
             } completion: { _ in
                 MainActor.assumeIsolated {
                     let quarter = abs(abs(delta) - .pi / 2) < 0.2
-                    self.finishCompensation(quarterTurn: quarter)
+                    self.finishCompensation(quarterTurn: quarter, finalSystemAngle: target)
                 }
+            }
+            withAnimation(.easeInOut(duration: 0.35)) {
+                self.controlAngle = -Double(target)
             }
         }
     }
 
     // MARK: - 归位
 
-    private func finishCompensation(quarterTurn: Bool) {
+    private func finishCompensation(quarterTurn: Bool, finalSystemAngle: CGFloat) {
         guard isTransitioning else { return }
         // 容器归零与连接角切换在同一帧完成（禁动画），净旋转变化为 0，画面不跳
         CATransaction.begin()
@@ -147,6 +178,8 @@ final class RotationBridge: ObservableObject {
         previewContainer?.finishCounterRotation(quarterTurn: quarterTurn)
         camera?.commitPreviewRotationAfterTransition()
         CATransaction.commit()
+        systemAngle = finalSystemAngle
+        controlAngle = -Double(finalSystemAngle)
         isTransitioning = false
         lastOrientation = currentOrientation()
     }

@@ -618,7 +618,16 @@ struct ContentView: View {
     @Binding var deepLinkPresetID: String?
     @StateObject private var camera = CameraService()
     @StateObject private var level = LevelSensor()
-    private let rotationBridge = RotationBridge.shared
+    @ObservedObject private var rotationBridge = RotationBridge.shared
+
+    /// 控件层永远使用机身竖屏逻辑坐标（与方向无关，转场中绝不 resize）
+    private static let portraitLayout: CGSize = {
+        let b = UIScreen.main.bounds
+        return CGSize(width: min(b.width, b.height), height: max(b.width, b.height))
+    }()
+    /// iPhone 13 Pro 竖屏安全区（59pt 状态栏 / 34pt Home Indicator），固定值避免转场中跳动
+    private static let portraitSafeTop: CGFloat = 59
+    private static let portraitSafeBottom: CGFloat = 34
 
     @State private var store: PresetStore?
     @State private var loadError: String?
@@ -795,12 +804,11 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
 
-                // v0.9.7：控件锚定在窗口上下两条边（即黑边），横竖屏共用同一套树。
-                // 转屏时窗口连同这两组按钮整体旋转，按键相对机身原地转 90°、不位移；
-                // 竖屏时的「顶部黑边」自然转到横屏的一侧，「底部黑边」转到另一侧，
-                // 两组按钮都留在黑边内，不压取景画面、也没有明暗跳变。
-                topControlBar
-                bottomControlBar
+                // v0.10.3：控件层与画面彻底分离为两套坐标系。
+                //  · 预览 / 压暗 / 九宫格：跟随系统旋转 + 转场反旋补偿 → 相对世界不动；
+                //  · 控件层：永远按机身竖屏逻辑坐标 (428×926) 布局，抵消系统的正立旋转，
+                //    于是按钮留在机身原地、字体跟机身转 90°，与原生相机横屏一致。
+                controlLayer(viewSize: viewSize)
             }
             .onAppear {
                 level.syncOrientation()
@@ -936,44 +944,56 @@ struct ContentView: View {
         }
     }
 
-    /// 顶部黑边：低频设置项（闪光、比例、定时、设置、参数）。
-    /// 竖屏时横排贴在屏幕顶部黑边；横屏时随窗口转到一侧，变成竖排一列，
-    /// 始终落在 177pt 宽的黑边内，不压在取景画面上。
+    /// 控件层容器：固定竖屏逻辑坐标 + 抵消系统 transform 的旋转。
+    /// 转场中只旋转、不 resize，因此按键相对机身严格原地，字体随机身转 90°。
+    private func controlLayer(viewSize: CGSize) -> some View {
+        let p = Self.portraitLayout
+        return ZStack {
+            topControlBar
+            bottomControlBar
+        }
+        .frame(width: p.width, height: p.height)
+        .rotationEffect(.radians(rotationBridge.controlAngle))
+        .position(x: viewSize.width / 2, y: viewSize.height / 2)
+    }
+
+    /// 顶部黑边：低频设置项（闪光、比例、定时、设置）。
+    /// 坐标固定在机身竖屏系内，横屏时随控件层一起转到机身一侧。
     private var topControlBar: some View {
-        GeometryReader { _ in
-            VStack {
-                HStack {
-                    Spacer(minLength: 0)
-                    // 参考 iPhone 原生：顶部居中四个纯图标，中心 y≈96pt
-                    HStack(spacing: 8) {
-                        iconButton(system: flashIcon(), size: 48,
-                                   active: camera.flashMode != .off) { cycleFlash() }
-                        aspectButton(size: 48)
-                        iconButton(system: "timer", size: 48,
-                                   active: camera.timerSeconds > 0) { showTimerPicker = true }
-                        iconButton(system: "gearshape", size: 48, active: false) { showOptions = true }
-                    }
-                    Spacer(minLength: 0)
+        let p = Self.portraitLayout
+        return VStack {
+            HStack {
+                Spacer(minLength: 0)
+                // 参考 iPhone 原生：顶部居中四个纯图标，中心 y≈96pt
+                HStack(spacing: 8) {
+                    iconButton(system: flashIcon(), size: 48,
+                               active: camera.flashMode != .off) { cycleFlash() }
+                    aspectButton(size: 48)
+                    iconButton(system: "timer", size: 48,
+                               active: camera.timerSeconds > 0) { showTimerPicker = true }
+                    iconButton(system: "gearshape", size: 48, active: false) { showOptions = true }
                 }
-                .padding(.top, max(windowSafeArea().top, 10) + 12)
                 Spacer(minLength: 0)
             }
+            .padding(.top, Self.portraitSafeTop + 12)
+            Spacer(minLength: 0)
         }
+        .frame(width: p.width, height: p.height)
     }
 
     /// 对标 iPhone 原生相机三行布局（位置逐项量测自参考图，428×926pt）：
-    ///  · 变焦档位 `.5 / 1x / 3`：距窗口底边 249pt（参考图中心 y≈677pt）；
-    ///  · 快门 84pt 白圆：距窗口底边 154pt（参考图中心 y≈772pt）；
+    ///  · 变焦档位 `.5 / 1x / 3`：距机身底边 249pt（参考图中心 y≈677pt）；
+    ///  · 快门 84pt 白圆：距机身底边 154pt（参考图中心 y≈772pt）；
     ///    右侧同排放黄圈六点场景入口（参考图中心 x≈368pt）；
     ///  · 最底行：左相册圆、中间场景切换胶囊、右实时参数圆（参考图中心 y≈869pt）。
-    /// 三行一律锚定窗口底边而非成片区：无论 4:3 / 16:9 / 1:1，按钮位置固定不跳动，
-    /// 横竖屏共用一套树原地旋转，不会因成片框变高而挤出屏幕。
+    /// 坐标全部固定在竖屏逻辑系，横屏整体随机身转 90°，绝不按横屏尺寸重排或消失。
     private var bottomControlBar: some View {
-        GeometryReader { g in
-            let w = g.size.width
-            let h = g.size.height
-            let safeBottom = max(windowSafeArea().bottom, 10)
+        let p = Self.portraitLayout
+        let w = p.width
+        let h = p.height
+        let safeBottom = Self.portraitSafeBottom
 
+        return ZStack {
             HStack(spacing: 22) {
                 ForEach(LensKey.allCases) { compactLensButton($0, size: 46) }
             }
@@ -996,6 +1016,7 @@ struct ContentView: View {
                        size: 46, active: !camera.lastWarnings.isEmpty) { showParameters = true }
                 .position(x: w - 61, y: h - safeBottom - 23)
         }
+        .frame(width: w, height: h)
     }
 
     /// 底部模式胶囊：对标 iPhone「视频 | 照片 | 人像」的位置与形态，
