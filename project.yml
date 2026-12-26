@@ -20,6 +20,8 @@ settings:
     ENABLE_BITCODE: NO
     CLANG_ENABLE_MODULES: YES
     SWIFT_EMIT_LOC_STRINGS: NO
+    # 崩溃排查必需：没有 dSYM 时设备堆栈只有偏移量，无法符号化到函数/行号。
+    DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
 
 targets:
   OneClickCamera:
@@ -34,8 +36,8 @@ targets:
       path: OneClickCamera/Info.plist
       properties:
         CFBundleDisplayName: 一键拍照 13PM
-        CFBundleShortVersionString: "0.9.3"
-        CFBundleVersion: "93"
+        CFBundleShortVersionString: "0.9.4"
+        CFBundleVersion: "94"
         NSCameraUsageDescription: "用于一键套用场景参数并拍照，照片仅保存在本机相册，不上传网络。"
         NSPhotoLibraryAddUsageDescription: "用于把拍摄的照片保存到相册，不读取其余照片。"
         NSPhotoLibraryUsageDescription: "用于把拍摄的照片保存到相册。"

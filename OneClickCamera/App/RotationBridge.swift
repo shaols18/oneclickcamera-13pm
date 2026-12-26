@@ -90,15 +90,21 @@ final class RotationBridge: ObservableObject {
 
         coordinator.animate(alongsideTransition: { _ in
             container.setCounterTransform(angle: -delta)
-        }, completion: { [weak self] _ in
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    // 转场被取消（用户转到一半又转回去）时不能转置宽高：
-                    // 此时界面方向没变，previewLayer 仍应保持原形状。
-                    let cancelled = coordinator.isCancelled
-                    let quarter = abs(abs(delta) - .pi / 2) < 0.2
-                    self?.finishCompensation(quarterTurn: quarter && !cancelled)
-                }
+        }, completion: { [weak self] context in
+            // 关键：只能读 completion 传进来的 `context`，绝不能再碰外层的 `coordinator`。
+            // 系统在这次回调返回后即开始回收转场上下文，之后再对它发消息就是野指针。
+            // iOS 27 的指针认证（PAC）会直接判定失败并抛 SIGSEGV，
+            // 崩溃栈即 `_dispatch_call_block_and_release → objc_msgSend`。
+            //
+            // v0.9.3 曾把这一步放进 DispatchQueue.main.async 里延迟一跳去读
+            // `coordinator.isCancelled`，等于给系统留出充分的回收时间——每次转屏必崩。
+            //
+            // `context.isCancelled` 在回调期间保证有效，且 completion 本身就在主线程，
+            // 不需要再切队列，改成同步落定。
+            let cancelled = context.isCancelled
+            let quarter = abs(abs(delta) - .pi / 2) < 0.2
+            MainActor.assumeIsolated {
+                self?.finishCompensation(quarterTurn: quarter && !cancelled)
             }
         })
     }

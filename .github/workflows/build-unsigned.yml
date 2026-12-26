@@ -47,8 +47,32 @@ jobs:
           zip -qry OneClickCamera-unsigned.ipa Payload
           ls -lh OneClickCamera-unsigned.ipa
 
+      # 崩溃排查必需：dSYM 里的 UUID 与设备崩溃报告对得上，才能符号化出函数名和行号。
+      # v0.9.3 启动崩溃就是没有 dSYM，只能靠反汇编机器码反查 selector 才定位到根因。
+      - name: Collect dSYM for symbolication
+        if: always()
+        run: |
+          mkdir -p build/dsym
+          find build/OneClickCamera.xcarchive/dSYMs -name "*.dSYM" -maxdepth 2 2>/dev/null \
+            -exec cp -R {} build/dsym/ \; || true
+          echo "=== dSYM UUIDs ==="
+          for f in build/dsym/*.dSYM/Contents/Resources/DWARF/*; do
+            [ -f "$f" ] && { echo "$f"; dwarfdump --uuid "$f" || true; }
+          done
+          echo "=== app binary UUID (must match) ==="
+          dwarfdump --uuid "build/OneClickCamera.xcarchive/Products/Applications/OneClickCamera.app/OneClickCamera" || true
+          zip -qry build/OneClickCamera-dSYM.zip build/dsym
+          ls -lh build/OneClickCamera-dSYM.zip
+
       - uses: actions/upload-artifact@v4
         with:
           name: OneClickCamera-unsigned
           path: build/OneClickCamera-unsigned.ipa
+          retention-days: 30
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OneClickCamera-dSYM
+          path: build/OneClickCamera-dSYM.zip
           retention-days: 30
