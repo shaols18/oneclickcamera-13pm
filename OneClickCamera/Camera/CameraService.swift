@@ -1274,7 +1274,6 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     }
 
     deinit {
-        for obs in rotationObservations { obs.invalidate() }
         NotificationCenter.default.removeObserver(self)
         volumeObservation?.invalidate()
         timerWorkItem?.cancel()
