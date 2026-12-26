@@ -107,10 +107,6 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     var previewIsPortrait: Bool { orientation.sensorIsPortrait }
     var videoRotationAngle: CGFloat { orientation.previewAngle }
     var captureRotationAngle: CGFloat { orientation.captureAngle }
-    private var rotationCoordinator: Any?   // iOS 17+ AVCaptureDevice.RotationCoordinator
-    private var rotationObservations: [NSKeyValueObservation] = []
-    /// v0.9：转场期间冻结预览连接角，改由预览容器随系统转场事务做反向抵消
-    private var previewRotationFrozen = false
     @Published var volumeKeyShutter = false
     @Published var nightStackOverride: Int? = nil   // nil = 跟随场景；1/3/5 = 手动指定降噪帧数
 
@@ -139,41 +135,13 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         let quality: String
     }
 
-    override init() {
-        super.init()
-        // iOS 17+ 只由 RotationCoordinator KVO 同步写方向，避免多路通知乱序回弹；
-        // iOS 16 无协调器，才用设备方向通知作为唯一入口。
-        if #available(iOS 17.0, *) {
-            return
-        }
-        NotificationCenter.default.addObserver(self, selector: #selector(handleDeviceRotation),
-                                               name: UIDevice.orientationDidChangeNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(handleDeviceRotation),
-                                               name: UIApplication.didBecomeActiveNotification, object: nil)
-    }
-
-    @objc nonisolated private func handleDeviceRotation() {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { self.syncLegacyRotation() }
-        } else {
-            Task { @MainActor in self.syncLegacyRotation() }
-        }
-    }
-
-    private var interfaceOrientation: UIInterfaceOrientation {
-        UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first?.interfaceOrientation ?? .portrait
-    }
-
-    /// 传感器固定横置：竖持需顺时针 90°，左横 180°，右横 0°，倒置 270°
-    private func rotationAngle(for orientation: UIInterfaceOrientation) -> CGFloat {
-        switch orientation {
-        case .portrait:            return 90
-        case .landscapeRight:      return 0
-        case .portraitUpsideDown:  return 270
-        case .landscapeLeft:       return 180
-        default:                   return 90
+    private static func normalizeAngle(_ a: CGFloat) -> CGFloat {
+        let r = ((a.truncatingRemainder(dividingBy: 360)) + 360).truncatingRemainder(dividingBy: 360)
+        switch r {
+        case 45..<135:  return 90
+        case 135..<225: return 180
+        case 225..<315: return 270
+        default:        return 0
         }
     }
 
@@ -186,113 +154,6 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         }
     }
 
-    /// 建立旋转协调器（iOS 17+）：主队列同步 KVO，预览角与拍摄角一次提交
-    func attachRotationObserver() {
-        guard let device = videoInput?.device else { return }
-        if #available(iOS 17.0, *) {
-            for obs in rotationObservations { obs.invalidate() }
-            rotationObservations.removeAll()
-            let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
-            rotationCoordinator = coordinator
-            // KVO 不回放当前值，先读一次再订阅
-            handleCoordinatorChange()
-            rotationObservations.append(
-                coordinator.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.new]) { [weak self] _, _ in
-                    self?.handleCoordinatorChange()
-                }
-            )
-            rotationObservations.append(
-                coordinator.observe(\.videoRotationAngleForHorizonLevelCapture, options: [.new]) { [weak self] _, _ in
-                    self?.handleCoordinatorChange()
-                }
-            )
-        } else {
-            syncLegacyRotation()
-        }
-    }
-
-    /// 协调器 KVO 已在主队列：必须同步应用以保留快速旋转序列的先后顺序
-    private func handleCoordinatorChange() {
-        guard #available(iOS 17.0, *),
-              let c = rotationCoordinator as? AVCaptureDevice.RotationCoordinator else { return }
-        let preview = c.videoRotationAngleForHorizonLevelPreview
-        let capture = c.videoRotationAngleForHorizonLevelCapture
-        let frozen = previewRotationFrozen
-        if Thread.isMainThread {
-            MainActor.assumeIsolated {
-                if frozen { applyCaptureRotation(capture) }
-                else { applyRotation(preview: preview, capture: capture) }
-            }
-        } else {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if frozen { self.applyCaptureRotation(capture) }
-                else { self.applyRotation(preview: preview, capture: capture) }
-            }
-        }
-    }
-
-    /// iOS 16 唯一方向入口；iOS 17+ 一律走协调器，不再由通知覆盖
-    func syncLegacyRotation() {
-        if #available(iOS 17.0, *) {
-            handleCoordinatorChange()
-        } else {
-            let angle = rotationAngle(for: interfaceOrientation)
-            if previewRotationFrozen { applyCaptureRotation(angle) }
-            else { applyRotation(preview: angle, capture: angle) }
-        }
-    }
-
-    /// 转场开始：冻结预览连接角（拍照角仍随设备更新，保证成片方向正确）
-    func freezePreviewRotation() {
-        previewRotationFrozen = true
-    }
-
-    /// 转场结束：一次性落定预览连接角，保证容器归零时净角度为 0。
-    /// 角度只认 RotationCoordinator 的真值，不猜 UIWindowScene.interfaceOrientation——
-    /// 转场 completion 那一刻窗口方向可能还没翻到新值，猜错会让转回竖屏时画面歪 90°。
-    func commitPreviewRotationAfterTransition() {
-        previewRotationFrozen = false
-        if #available(iOS 17.0, *),
-           rotationCoordinator is AVCaptureDevice.RotationCoordinator {
-            handleCoordinatorChange()
-        } else {
-            syncLegacyRotation()
-        }
-    }
-
-    private static func normalizeAngle(_ a: CGFloat) -> CGFloat {
-        let r = ((a.truncatingRemainder(dividingBy: 360)) + 360).truncatingRemainder(dividingBy: 360)
-        switch r {
-        case 45..<135:  return 90
-        case 135..<225: return 180
-        case 225..<315: return 270
-        default:        return 0
-        }
-    }
-
-    /// 单写源：连接角与 @Published 方向状态在同一个 CoreAnimation 事务内落定
-    private func applyRotation(preview rawPreview: CGFloat, capture rawCapture: CGFloat) {
-        let p = Self.normalizeAngle(rawPreview)
-        let c = Self.normalizeAngle(rawCapture)
-        let state = OrientationState(
-            previewAngle: p,
-            captureAngle: c,
-            isLandscape: (p == 0 || p == 180),
-            sensorIsPortrait: (p == 90 || p == 270),
-            notchOnRight: (interfaceOrientation == .landscapeLeft)
-        )
-        // v0.9：连续过渡由预览容器随系统转场事务反向抵消，连接角只在
-        // 启动 / 切镜头 / 转场落定时瞬切，必须禁隐式动画，避免二次旋转。
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        setConnectionAngle(previewLayer.connection, angle: p)
-        setConnectionAngle(backdropLayer.connection, angle: p)
-        setConnectionAngle(photoOutput.connection(with: .video), angle: c)
-        if orientation != state { orientation = state }
-        CATransaction.commit()
-    }
-
     private func setConnectionAngle(_ conn: AVCaptureConnection?, angle: CGFloat) {
         guard let conn else { return }
         if #available(iOS 17.0, *), conn.isVideoRotationAngleSupported(angle) {
@@ -300,6 +161,37 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         } else {
             conn.videoOrientation = videoOrientation(for: angle)
         }
+    }
+
+    /// v0.11.3：窗口锁定竖屏，预览连接角恒为 90°、全程零切换；
+    /// 连续旋转由预览容器 transform = -phi 完成，彻底消除切片抖动。
+    /// 启动、切换镜头、上窗后都要重设（连接会重建）。
+    func configureRotation() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        setConnectionAngle(previewLayer.connection, angle: 90)
+        setConnectionAngle(backdropLayer.connection, angle: 90)
+        applyCaptureRotation(captureRotationAngle)
+        CATransaction.commit()
+    }
+
+    /// 拍照角由 CoreMotion 的物理方向独立驱动（预览角保持 90° 不变）。
+    /// 只在 90° 象限吸附时调用，因此不会逐帧触发 SwiftUI 重绘。
+    func setPhysicalCaptureAngle(_ angle: CGFloat, isLandscape: Bool) {
+        let c = Self.normalizeAngle(angle)
+        let state = OrientationState(
+            previewAngle: 90,
+            captureAngle: c,
+            isLandscape: isLandscape,
+            sensorIsPortrait: true,
+            notchOnRight: false
+        )
+        guard orientation != state else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyCaptureRotation(c)
+        orientation = state
+        CATransaction.commit()
     }
 
     private func applyCaptureRotation(_ angle: CGFloat) {
@@ -330,7 +222,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             backdropLayer.session = session
             backdropLayer.videoGravity = .resizeAspectFill
             await startRunning()
-            attachRotationObserver()
+            configureRotation()
             setupVolumeKeyShutter()
             statusText = "就绪"
         } catch {
@@ -380,7 +272,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             }
         }
         isRunning = session.isRunning
-        syncLegacyRotation()  // 连接通常要等 startRunning 后才可用
+        configureRotation()  // 连接通常要等 startRunning 后才可用
     }
 
     func stopRunning() {
@@ -414,7 +306,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             videoInput = input
             activeLens = key
             setZoomInternal(targetZoom, device: device)
-            attachRotationObserver()  // 协调器绑定设备，换镜头后必须重建
+            configureRotation()  // 换镜头后连接重建，需重设固定连接角
             return true
         } catch {
             if let old = videoInput { session.addInput(old) }

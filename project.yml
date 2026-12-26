@@ -36,8 +36,8 @@ targets:
       path: OneClickCamera/Info.plist
       properties:
         CFBundleDisplayName: 一键拍照 13PM
-        CFBundleShortVersionString: "0.11.2"
-        CFBundleVersion: "113"
+        CFBundleShortVersionString: "0.11.3"
+        CFBundleVersion: "114"
         # v0.11.0 去头：相机启动即隐藏状态栏，与 iPhone 原生相机一致
         UIStatusBarHidden: true
         UIViewControllerBasedStatusBarAppearance: false
@@ -45,10 +45,10 @@ targets:
         NSPhotoLibraryAddUsageDescription: "用于把拍摄的照片保存到相册，不读取其余照片。"
         NSPhotoLibraryUsageDescription: "用于把拍摄的照片保存到相册。"
         NSMicrophoneUsageDescription: "演唱会视频录制需要麦克风权限（仅录像时使用）。"
+        # v0.11.3：窗口锁定竖屏，彻底退出 UIKit 自动旋转链路；
+        # 连续旋转由 CoreMotion 单角自驱（预览/顶部图标 -phi，底部不动），消除切片抖动。
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
         UISupportedInterfaceOrientations~ipad:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationPortraitUpsideDown

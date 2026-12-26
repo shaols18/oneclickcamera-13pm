@@ -3,11 +3,10 @@ import UIKit
 import AVFoundation
 import CoreMotion
 
-// MARK: - 预览层容器（v0.11：中心基准坐标 + 随系统窗口连续旋转）
+// MARK: - 预览层容器（v0.11.3：窗口锁定竖屏 + CoreMotion 单角自驱 -phi）
 
-/// 裁剪到屏幕边界的外壳，防止转场时放大的对角容器露出屏幕外。
-/// 黑边与压暗提示放在 spinView 内（与 previewLayer 共享同一坐标系），
-/// 随系统窗口连续旋转，与 iPhone 原生相机一致。
+/// 裁剪到屏幕边界的外壳；spinView 是对角线正方形，由 RotationBridge 直接
+/// 逐帧设置 transform = -phi，相对世界稳定不动，任何中间角都盖满屏幕。
 final class PreviewClippingView: UIView {
     let spinView: CameraPreviewContainer
 
@@ -26,9 +25,7 @@ final class PreviewClippingView: UIView {
         super.layoutSubviews()
         let s = bounds.size
         spinView.center = CGPoint(x: s.width / 2, y: s.height / 2)
-        if !RotationBridge.shared.isTransitioning {
-            spinView.setScreenSize(s)
-        }
+        spinView.setScreenSize(s)
     }
 }
 
@@ -48,17 +45,12 @@ final class CameraPreviewContainer: UIView {
     /// 而画幅在转场中是静止的，若留在 SwiftUI 层就会随屏幕正转而错位。
     private let gridLayer = CAShapeLayer()
     private var normalSize: CGSize = .zero
-    /// 转场进行中：冻结几何 + 两层预览铺满全屏、压暗/网格临时隐藏
-    private var geometryFrozen = false
-    private var transitionActive = false
     /// 是否显示构图网格（由 SwiftUI 侧注入）
     var showsGrid: Bool = true {
         didSet {
             guard showsGrid != oldValue else { return }
-            // 转场期间保持隐藏，避免斜着扫过画面
-            if !transitionActive { gridLayer.isHidden = !showsGrid }
-            // 从隐藏切回显示时 path 可能已过期（隐藏期间没有重算），补一次
-            if showsGrid && !transitionActive { updateLayerFrames() }
+            gridLayer.isHidden = !showsGrid
+            if showsGrid { updateLayerFrames() }
         }
     }
     var onWindowAttach: (() -> Void)?
@@ -101,19 +93,14 @@ final class CameraPreviewContainer: UIView {
     }
 
     func setScreenSize(_ size: CGSize) {
-        // 转场进行中不改容器尺寸，否则会与反旋叠加产生「打开」动作
-        if geometryFrozen {
-            normalSize = size
-            return
-        }
         normalSize = size
         applyCenterBasedSize(boundsSize(for: size))
         updateLayerFrames()
     }
 
     /// 容器边长取屏幕对角线，做成正方形。
-    /// 正方形绕中心旋转任意角度都与自身重合，因此转场期间容器始终完整盖住屏幕，
-    /// 无需任何 resize——这是「画面不胀开」的前提。
+    /// 正方形绕中心旋转任意角度都盖满屏幕（外接圆半径 = 屏幕半对角），
+    /// 全程不改 frame / bounds，无缩放呼吸、无黑三角。
     private func boundsSize(for screen: CGSize) -> CGSize {
         guard screen.width > 1, screen.height > 1 else { return screen }
         let d = hypot(screen.width, screen.height)
@@ -122,27 +109,16 @@ final class CameraPreviewContainer: UIView {
 
     func update(size: CGSize, crop: CGSize) {
         guard targetSize != size || targetCrop != crop else { return }
-        // 转场进行中一律丢弃 SwiftUI 推来的几何：此时上层正按新横竖屏重排，
-        // 中途推来的是半成品（一个转场里可能连推多个不同值）。
-        // 若逐帧套用，previewLayer 会随反旋同步被拉伸/缩放，视觉上就是
-        // 用户报的「左右/上下打开」。终值在 finishCounterRotation 里由
-        // 转置旧尺寸直接得出，与 SwiftUI 最终推来的值严格相等。
-        if geometryFrozen { return }
         targetSize = size
         targetCrop = crop
         updateLayerFrames()
     }
 
     private func updateLayerFrames() {
-        // 转场期间两层预览均全屏铺满、压暗/网格隐藏，不接受任何中间态几何
-        guard !transitionActive else { return }
-        // 容器本身是对角线正方形（边长远大于屏幕），绝不能拿 bounds.size 当画面尺寸，
-        // 否则 previewLayer 会被铺成正方形、比例全错。几何未就绪时直接不动。
         guard targetSize.width > 1, targetSize.height > 1 else { return }
         let s = targetSize
         let c = (targetCrop.width > 1 && targetCrop.height > 1) ? targetCrop : s
-        // 遮罩要盖到可见区之外。容器是正方形，取边长一半即可完整覆盖；
-        // 首次布局前 bounds 可能还是 0，用画面自身的半对角兜底。
+        // 遮罩要盖到整个对角正方形之外，因此转到任意角度都不会漏出底色
         let half = max(max(bounds.width, bounds.height) / 2,
                        hypot(s.width, s.height) / 2)
 
@@ -153,11 +129,9 @@ final class CameraPreviewContainer: UIView {
         let f = CGRect(x: -s.width / 2, y: -s.height / 2, width: s.width, height: s.height)
         if previewLayer.frame != f { previewLayer.frame = f }
 
-        // 铺满屏幕的背景预览（中心基准坐标）：提供画幅外被压暗的真实画面
-        let screenSize = (normalSize.width > 1 && normalSize.height > 1) ? normalSize : s
-        let scr = CGRect(x: -screenSize.width / 2, y: -screenSize.height / 2,
-                         width: screenSize.width, height: screenSize.height)
-        if backdropLayer.frame != scr { backdropLayer.frame = scr }
+        // 背景预览铺满整个对角正方形：任意旋转角下，压暗区显示的都是真实画面
+        let big = CGRect(x: -half, y: -half, width: half * 2, height: half * 2)
+        if backdropLayer.frame != big { backdropLayer.frame = big }
 
         // 画幅外压暗：整个对角正方形挖掉传感器预览区。
         // 覆盖到可见区之外，转到任意角度都不会漏出背景色。
@@ -167,7 +141,6 @@ final class CameraPreviewContainer: UIView {
         // 绝不能写 layer.frame = big——frame 会把 bounds.origin 留在 (0,0)、
         // position 设为 big 中心 (0,0)，导致路径整体被偏移 (-half,-half)，
         // v0.9.7 的左上角纯黑象限就是这么来的（同时把网格推到了屏幕外）。
-        let big = CGRect(x: -half, y: -half, width: half * 2, height: half * 2)
         func alignCenterOrigin(_ l: CAShapeLayer) {
             l.bounds = big
             l.position = .zero
@@ -209,60 +182,6 @@ final class CameraPreviewContainer: UIView {
         CATransaction.commit()
     }
 
-    /// 转场开始：两层预览同时铺满整个容器并隐藏压暗/九宫格。
-    ///
-    /// 这是消除「转场切片」的关键：过去 previewLayer 只有 428×571 的传感器区，
-    /// 其余部分被 barLayer 压暗，转场时这块亮竖条连同斜黑边扫过屏幕。
-    /// 两层预览同源、同连接角、同 resizeAspectFill，铺满后完全重合，
-    /// 于是整个转场过程中是一整幅连续画面，相对世界稳定不动。
-    func beginCounterRotation() {
-        geometryFrozen = true
-        transitionActive = true
-        let s = (normalSize.width > 1 && normalSize.height > 1)
-            ? normalSize
-            : CGSize(width: targetSize.width, height: targetSize.height)
-        // 两层同 frame 完全重合：整幅画面与 backdropLayer 原本的全屏铺满比例一致，
-        // 且随窗口 transform 旋转时始终盖满插值中的窗口，不漏底、无斜黑边。
-        let full = CGRect(x: -s.width / 2, y: -s.height / 2, width: s.width, height: s.height)
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        previewLayer.frame = full
-        backdropLayer.frame = full
-        barLayer.isHidden = true
-        dimLayer.isHidden = true
-        gridLayer.isHidden = true
-        CATransaction.commit()
-    }
-
-    /// 转场落定：恢复画幅压暗与九宫格，几何转置与连接角切换在同一帧同一事务完成，
-    /// 与系统窗口 transform 归零严格抵消（窗口旋转 -delta + 连接角变化 +delta = 0），
-    /// 画面不跳。
-    ///
-    /// 尺寸可以直接转置：竖屏 4:3 为 428×570.67、横屏为 570.67×428，互为转置，
-    /// resizeAspectFill 的缩放系数保持 1，只有裁切窗口换了朝向。
-    /// - Parameter quarterTurn: 是否发生了 90°/270° 转动（180° 与取消转场均不转置）
-    func finishCounterRotation(quarterTurn: Bool) {
-        if let s = superview?.bounds.size, s.width > 1, s.height > 1 { normalSize = s }
-        geometryFrozen = false
-        transitionActive = false
-
-        if quarterTurn, targetSize.width > 1, targetSize.height > 1 {
-            targetSize = CGSize(width: targetSize.height, height: targetSize.width)
-            targetCrop = CGSize(width: targetCrop.height, height: targetCrop.width)
-        }
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        barLayer.isHidden = false
-        gridLayer.isHidden = !showsGrid
-        // 容器全程不施加 transform，随系统窗口一起连续旋转
-        // 容器始终是对角线正方形：横竖屏的 hypot 相同，尺寸前后完全一致，无 resize
-        applyCenterBasedSize(boundsSize(for: normalSize))
-        updateLayerFrames()
-        CATransaction.commit()
-    }
-
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil { onWindowAttach?() }
@@ -290,6 +209,46 @@ struct PreviewView: UIViewRepresentable {
         uiView.spinView.showsGrid = showsGrid
         uiView.spinView.update(size: geometry.previewFillRect.size, crop: geometry.cropRect.size)
         RotationBridge.shared.previewContainer = uiView.spinView
+    }
+}
+
+/// 顶部单个图标的 UIKit 旋转宿主。
+/// 位置固定在竖屏顶部不动，RotationBridge 每帧直设 UIView.transform = -phi，
+/// 于是图标与文字随机身转 90°、零 SwiftUI 重绘。
+struct RotatingIconHost<Content: View>: UIViewRepresentable {
+    let content: Content
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let host = UIView(frame: .zero)
+        host.backgroundColor = .clear
+        let hc = UIHostingController(rootView: content)
+        hc.view.backgroundColor = .clear
+        hc.view.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(hc.view)
+        NSLayoutConstraint.activate([
+            hc.view.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            hc.view.trailingAnchor.constraint(equalTo: host.trailingAnchor),
+            hc.view.topAnchor.constraint(equalTo: host.topAnchor),
+            hc.view.bottomAnchor.constraint(equalTo: host.bottomAnchor)
+        ])
+        context.coordinator.hosting = hc
+        RotationBridge.shared.registerTopIconHost(host)
+        return host
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.hosting?.rootView = content
+        RotationBridge.shared.registerTopIconHost(uiView)
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        RotationBridge.shared.unregisterTopIconHost(uiView)
+    }
+
+    final class Coordinator {
+        var hosting: UIHostingController<Content>?
     }
 }
 
@@ -600,13 +559,12 @@ final class LevelSensor: ObservableObject {
                     self.isLevel = false
                     return
                 }
-                // 竖持：水平线是屏幕的横轴 → 倾斜由 g.x 相对 g.y 决定
-                // 横持：屏幕横轴变成机身的纵轴 → 用 g.y 相对 g.x
-                let landscape = self.interfaceOrientation.isLandscape
-                let cross = landscape ? g.y : g.x
-                let along = landscape ? g.x : g.y
-                // atan2(横向分量, 纵向分量)：纵向为 0 时是 90° 竖拍，不会误判
-                let r = atan2(Double(cross), Double(abs(along)))
+                // 倾角 = 当前重力角与已吸附机身方向（0/90/180/270°）之差
+                let raw = atan2(Double(g.x), -Double(g.y))
+                let target = RotationBridge.shared.snappedAngle
+                var r = raw - target
+                while r > .pi { r -= 2 * .pi }
+                while r < -.pi { r += 2 * .pi }
                 self.roll = r
                 self.isLevel = abs(r) < Self.levelTolerance
             }
@@ -672,23 +630,17 @@ struct ContentView: View {
 
     var body: some View {
         GeometryReader { geo in
-            // 横竖屏、传感器形状、刘海侧全部来自相机服务同一帧发布的 OrientationState，
-            // 不再用 GeometryReader 宽高在中途翻转，避免与 videoRotationAngle 错帧甩动
-            let isLandscape = camera.orientation.isLandscape
+            // v0.11.3：窗口锁定竖屏、预览连接角恒 90°，因此取景几何永远固定为竖屏，
+            // 连续旋转全部由预览容器 transform = -phi 承担，不产生任何 geometry 跳变。
             let viewSize = geo.size
             let geom = CameraGeometry(viewSize: viewSize,
                                       aspect: camera.aspectRatio,
-                                      isLandscape: isLandscape,
-                                      sensorIsPortrait: camera.orientation.sensorIsPortrait)
+                                      isLandscape: false,
+                                      sensorIsPortrait: true)
             ZStack {
-                // 透明锚点：等 SwiftUI 上窗后把旋转探测 VC 挂到窗口
-                RotationProbeInstaller()
-                    .frame(width: 1, height: 1)
-                    .allowsHitTesting(false)
-
                 PreviewView(layer: camera.previewLayer, backdropLayer: camera.backdropLayer,
                             geometry: geom, showsGrid: showGrid,
-                            onWindowAttach: { camera.attachRotationObserver() })
+                            onWindowAttach: { camera.configureRotation() })
                     .ignoresSafeArea()
 
                 GestureHostView(
@@ -766,27 +718,30 @@ struct ContentView: View {
                 if level.isActive {
                     let cy = viewSize.height / 2
 
-                    // 基准虚线（不动）
-                    HStack(spacing: 6) {
-                        ForEach(0..<9, id: \.self) { _ in
-                            Rectangle()
-                                .fill(Color.white.opacity(0.35))
-                                .frame(width: 14, height: 1)
+                    Group {
+                        // 基准虚线（世界水平）
+                        HStack(spacing: 6) {
+                            ForEach(0..<9, id: \.self) { _ in
+                                Rectangle()
+                                    .fill(Color.white.opacity(0.35))
+                                    .frame(width: 14, height: 1)
+                            }
                         }
-                    }
-                    .position(x: viewSize.width / 2, y: cy)
-                    .allowsHitTesting(false)
-
-                    // 倾斜指示线：绕中心旋转 roll，长度按配平状态变化
-                    let deg = level.roll * 180 / .pi
-                    Rectangle()
-                        .fill(level.isLevel ? Color.yellow : Color.white.opacity(0.92))
-                        .frame(width: level.isLevel ? geom.cropRect.width * 0.5 : geom.cropRect.width * 0.34,
-                               height: level.isLevel ? 2.5 : 1.6)
-                        .rotationEffect(.degrees(deg))
                         .position(x: viewSize.width / 2, y: cy)
-                        .shadow(color: .black.opacity(0.35), radius: 1.5)
-                        .allowsHitTesting(false)
+
+                        // 倾斜指示线：绕中心旋转 roll，长度按配平状态变化
+                        let deg = level.roll * 180 / .pi
+                        Rectangle()
+                            .fill(level.isLevel ? Color.yellow : Color.white.opacity(0.92))
+                            .frame(width: level.isLevel ? geom.cropRect.width * 0.5 : geom.cropRect.width * 0.34,
+                                   height: level.isLevel ? 2.5 : 1.6)
+                            .rotationEffect(.degrees(deg))
+                            .position(x: viewSize.width / 2, y: cy)
+                            .shadow(color: .black.opacity(0.35), radius: 1.5)
+                    }
+                    .frame(width: viewSize.width, height: viewSize.height)
+                    .rotationEffect(.radians(-rotationBridge.snappedAngle))
+                    .allowsHitTesting(false)
                 }
 
                 if let z = zoomHUD {
@@ -816,23 +771,14 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
 
-                // v0.11.0：控件层与预览共用同一条系统转场曲线，各自方向不同。
-                //  · 预览 / 压暗 / 九宫格：随系统窗口连续转 90°，连接角同帧补偿 → 相对世界稳定；
-                //  · 控件层：永远按机身竖屏逻辑坐标 (428×926) 布局，逐帧取反窗口的实时旋转角，
-                //    于是按钮留在机身原地、字体跟机身转 90°，与原生相机横屏一致。
-                // 两者都取自同一系统窗口动画，不再有第二条独立曲线。
                 controlLayer(viewSize: viewSize)
             }
             .onAppear {
-                level.syncOrientation()
                 rotationBridge.camera = camera
+                rotationBridge.start()
             }
         }
         .ignoresSafeArea()
-        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
-            // 仅水平仪使用；预览角在 iOS 17+ 只由 RotationCoordinator 同步写入
-            level.syncOrientation()
-        }
         .sheet(isPresented: $showScenePicker) { scenePicker }
         .sheet(isPresented: $showOptions) { optionsSheet }
         .sheet(isPresented: $showParameters) { parametersSheet }
@@ -862,7 +808,7 @@ struct ContentView: View {
                 loadError = error.localizedDescription
             }
         }
-        .onDisappear { level.stop() }
+        .onDisappear { level.stop(); rotationBridge.stop() }
         .onReceive(camera.$lastCapturedRecord) { rec in
             guard let rec = rec else { return }
             CalibrationLog.shared.append(rec)
@@ -958,8 +904,8 @@ struct ContentView: View {
         }
     }
 
-    /// 控件层容器：固定竖屏逻辑坐标 + 抵消系统 transform 的旋转。
-    /// 转场中只旋转、不 resize，因此按键相对机身严格原地，字体随机身转 90°。
+    /// 控件层：整体固定在机身竖屏逻辑坐标 (428×926)，两层分开驱动。
+    /// 顶部图标自身旋转 -phi（原地转 90° 横躺）；底部控件 transform = 0（不动）。
     private func controlLayer(viewSize: CGSize) -> some View {
         let p = Self.portraitLayout
         return ZStack {
@@ -967,42 +913,37 @@ struct ContentView: View {
             bottomControlBar
         }
         .frame(width: p.width, height: p.height)
-        .rotationEffect(.radians(rotationBridge.controlAngle))
         .position(x: viewSize.width / 2, y: viewSize.height / 2)
-        // 落定帧的补偿角必须与窗口 transform 归零同帧生效，禁掉 SwiftUI 隐式动画
-        .transaction { $0.animation = nil }
     }
 
-    /// 顶部黑边：低频设置项（闪光、比例、定时、设置）。
-    /// 坐标固定在机身竖屏系内，横屏时随控件层一起转到机身一侧。
+    /// 顶部三个低频设置项（闪光、比例、定时），中心 y≈95pt。
+    /// 每个图标各有 UIKit 旋转宿主，位置留在机身顶部原地，图标自身转 -phi。
+    /// 设置齿轮已移到底部右侧原六点按钮位置。
     private var topControlBar: some View {
         let p = Self.portraitLayout
-        return VStack {
-            HStack {
-                Spacer(minLength: 0)
-                // 参考 iPhone 原生：顶部居中四个纯图标，中心 y≈96pt
-                HStack(spacing: 8) {
-                    iconButton(system: flashIcon(), size: 48,
-                               active: camera.flashMode != .off) { cycleFlash() }
-                    aspectButton(size: 48)
-                    iconButton(system: "timer", size: 48,
-                               active: camera.timerSeconds > 0) { showTimerPicker = true }
-                    iconButton(system: "gearshape", size: 48, active: false) { showOptions = true }
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.top, Self.portraitSafeTop + 12)
-            Spacer(minLength: 0)
+        let y = Self.portraitSafeTop + 12 + 24
+        return ZStack {
+            RotatingIconHost(content: iconButton(system: flashIcon(), size: 48,
+                                                 active: camera.flashMode != .off) { cycleFlash() })
+                .frame(width: 48, height: 48)
+                .position(x: p.width / 2 - 56, y: y)
+
+            RotatingIconHost(content: aspectButton(size: 48))
+                .frame(width: 48, height: 48)
+                .position(x: p.width / 2, y: y)
+
+            RotatingIconHost(content: iconButton(system: "timer", size: 48,
+                                                 active: camera.timerSeconds > 0) { showTimerPicker = true })
+                .frame(width: 48, height: 48)
+                .position(x: p.width / 2 + 56, y: y)
         }
         .frame(width: p.width, height: p.height)
     }
 
-    /// 对标 iPhone 原生相机三行布局（位置逐项量测自参考图，428×926pt）：
-    ///  · 变焦档位 `.5 / 1x / 3`：距机身底边 249pt（参考图中心 y≈677pt）；
-    ///  · 快门 84pt 白圆：距机身底边 154pt（参考图中心 y≈772pt）；
-    ///    右侧同排放黄圈六点场景入口（参考图中心 x≈368pt）；
-    ///  · 最底行：左相册圆、中间场景切换胶囊、右实时参数圆（参考图中心 y≈869pt）。
-    /// 坐标全部固定在竖屏逻辑系，横屏整体随机身转 90°，绝不按横屏尺寸重排或消失。
+    /// 底部控件（不旋转，留在机身底部原地）：
+    ///  · 变焦档位 `.5 / 1x / 3`：y = h - 249；
+    ///  · 快门 84pt 白圆：y = h - 154，右侧 y = h - 150 是设置齿轮（原六点位置）；
+    ///  · 最底行：左相册、中间场景切换胶囊、右实时参数。
     private var bottomControlBar: some View {
         let p = Self.portraitLayout
         let w = p.width
@@ -1017,6 +958,9 @@ struct ContentView: View {
 
             sizedShutterButton(84)
                 .position(x: w / 2, y: h - 154)
+
+            iconButton(system: "gearshape", size: 46, active: false) { showOptions = true }
+                .position(x: w - 60, y: h - 150)
 
             thumbnailButton(size: 46)
                 .position(x: 61, y: h - safeBottom - 23)
