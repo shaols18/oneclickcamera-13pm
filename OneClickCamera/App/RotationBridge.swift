@@ -1,21 +1,29 @@
 import SwiftUI
 import UIKit
+import QuartzCore
 
-/// v0.9.1 旋转补偿：让取景内容相对世界不动（与原生相机一致）。
+/// v0.11.0 旋转架构：回到 iPhone 原生相机的机制——预览不反旋、不压制。
 ///
-/// 为什么必须是这条架构：
-///  · `AVCaptureConnection.videoRotationAngle` 只有 0/90/180/270 四个合法值
-///    （Apple 文档明确，其它值抛 NSInvalidArgumentException），无法连续跟随；
-///  · SwiftUI 的横竖屏切换是重新布局，不对外层视图施加 transform，
-///    所以在视图层级里读不到连续旋转角（v0.9 路线已实测失败）；
-///  · 唯一能与系统旋转动画共用同一条时间曲线的，是转场协调器
-///    `UIViewControllerTransitionCoordinator`。
+/// 系统横竖屏转场的真相（Apple QA1890 "Preventing a View From Rotating"）：
+///  · autorotation 是给 UIWindow 施加旋转 transform 并同时动画 bounds；
+///  · 手机转 +90° 时窗口转 -90°，两者抵消，所以整个视图树相对世界正立；
+///  · AVCaptureDevice.RotationCoordinator 提供的 videoRotationAngleForHorizonLevelPreview
+///    正是配合这一机制计算的：窗口 transform 归零与连接角切换在同一帧净值为 0。
+/// 因此 AVCam 官方文档只做一件事：KVO 到了角度就直接写 connection.videoRotationAngle，
+/// 完全没有反旋补偿、没有几何冻结后的瞬间甩回。
 ///
-/// 做法：用一个透明探测控制器接收 `viewWillTransition(to:with:)`，在
-/// `animate(alongsideTransition:)` 里给预览容器施加与 `targetTransform` 严格
-/// 反向的旋转，两者逐帧抵消；转场结束在同一事务里把连接角切到目标角、
-/// 容器归零，净角度为 0，画面不跳。若拿不到协调器，退到设备方向通知 +
-/// 与系统一致时长（0.35s）的动画兜底。
+/// v0.9~v0.10.4 的错误就在这里：我们给预览容器加 -delta 反旋，把系统的连续旋转
+/// 抵消成「压住不动」，再在转场结束把 transform 归零 + 几何转置 + 连接角切换一次性
+/// 执行，于是在最后一帧把 90° 一次性甩出去——这就是录屏里测到的 45° 回跳和
+/// 全段最大结构突变，也就是用户说的「一抖」「画面切片」。
+///
+/// 本版做法：
+///  · 预览容器全程 transform = identity，随窗口动画连续转 90°，与 iPhone 完全一致；
+///  · 连接角在转场期间冻结、落定帧随窗口 transform 归零同帧提交，净值为 0；
+///  · 控件层需要「留在机身原地、字体横躺 90°」，故须抵消窗口旋转；
+///    用一根与窗口共用同一转场事务的透明驱动视图 + CADisplayLink 逐帧读
+///    presentation transform，让控件角与窗口角逐帧严格反向、同一条曲线，
+///    取代 v0.10.4 另起的 withAnimation(.easeInOut(0.35)) 第二条曲线。
 @MainActor
 final class RotationBridge: ObservableObject {
     static let shared = RotationBridge()
@@ -24,12 +32,9 @@ final class RotationBridge: ObservableObject {
     weak var previewContainer: CameraPreviewContainer?
 
     /// 故意不加 @Published：转场期间频繁翻转会引起 SwiftUI 重绘抖动。
-    /// 预览容器直接读这个值，不需要走 SwiftUI 依赖系统。
     private(set) var isTransitioning = false
 
-    /// v0.10.4：控件层需要施加的旋转角（弧度），按 controlAngle -= delta 累积，
-    /// 恒等于「-系统累计旋转角」。系统的旋转让普通 UI 相对世界正立；控件层抵消它之后
-    /// 就随机身一起转，于是按钮留在机身原地、字体跟机身转 90°，与原生相机横屏一致。
+    /// 控件层需要施加的旋转角（弧度），按 -窗口实时角逐帧更新。
     /// 竖屏恒为 0，左横 / 右横各为 ∓90°，转回竖屏必然精确归零。
     @Published private(set) var controlAngle: Double = 0
 
@@ -38,6 +43,12 @@ final class RotationBridge: ObservableObject {
     private var lastOrientation: UIInterfaceOrientation = .portrait
     private var observer: NSObjectProtocol?
     private var generating = false
+
+    /// 与窗口共用同一转场动画事务的角度驱动视图：它的 transform 从 0 动画到 delta，
+    /// 曲线、时长、可打断性都与系统窗口旋转完全相同。
+    private weak var angleDriver: UIView?
+    private var displayLink: CADisplayLink?
+    private var displayStartControl: Double = 0
 
     private init() {}
 
@@ -68,59 +79,55 @@ final class RotationBridge: ObservableObject {
         p.view.isUserInteractionEnabled = false
 
         // 必须把 p.view 挂到 root.view 之下，与 addChild 声明的父子关系保持一致。
-        // 早期版本写成 root.addChild(p) 后 window.insertSubview(p.view, at: 0)，
-        // UIKit 会检测到 view 所属控制器与所在层级不符，抛
-        // UIViewControllerHierarchyInconsistency 并 abort()——每次启动必崩。
         root.addChild(p)
-        // 放在最底层：探测视图完全透明且不接收触摸，不能遮挡 SwiftUI 内容
         root.view.insertSubview(p.view, at: 0)
-        // 挂载后再按容器实际尺寸铺满，避免 install 时机早于布局导致 0 尺寸
         p.view.frame = root.view.bounds
         p.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         p.didMove(toParent: root)
         probe = p
+
+        // 透明驱动视图：只承载 transform 动画，不参与命中测试与绘制
+        let driver = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        driver.backgroundColor = .clear
+        driver.isUserInteractionEnabled = false
+        driver.alpha = 0
+        root.view.addSubview(driver)
+        angleDriver = driver
     }
 
     // MARK: - 首选触发：系统转场协调器
 
     func handleWillTransition(coordinator: UIViewControllerTransitionCoordinator) {
         guard !isTransitioning else { return }
-        // targetTransform 描述的是「本次转场要施加的增量旋转」：
+        // targetTransform 是「本次转场要施加的增量旋转」：
         // 竖→横 ±90°，横→竖 ∓90°，左横↔右横 ±180°。
-        // v0.10.3 曾误把它当绝对目标角再减一次已存角度，导致横→竖算出 ∓180°、
-        // 控件角停在 ±90°、几何不转置，正是「横屏好了竖屏坏」的根因。
         let t = coordinator.targetTransform
         let delta = atan2(t.b, t.a)
         guard abs(delta) > 0.01 else { return }
         guard let container = previewContainer else { return }
 
         isTransitioning = true
+        // 连接角冻结到落定帧，与窗口 transform 归零同帧提交（净角度 0，不跳）
         camera?.freezePreviewRotation()
         container.beginCounterRotation()
         let startControl = controlAngle
         let finalControl = startControl - Double(delta)
 
-        coordinator.animate(alongsideTransition: { [self] _ in
-            // 预览与控件共用同一个 delta，同一条系统动画曲线：
-            //  · 预览转场中 -delta，落定归零 + 切连接角 → 世界不动；
-            //  · 控件累积 -delta → 相对机身不动、字体跟机身转 90°。
-            container.setCounterTransform(angle: -delta)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        angleDriver?.transform = .identity
+        CATransaction.commit()
+
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            // 关键：预览容器不做任何反旋，随窗口连续转，与 iPhone 原生相机一致。
+            // 只有驱动视图承担 delta 动画，供控件角逐帧取反。
             MainActor.assumeIsolated {
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    self.controlAngle = finalControl
-                }
+                self?.angleDriver?.transform = CGAffineTransform(rotationAngle: delta)
+                self?.startDisplayLink(startControl: startControl)
             }
         }, completion: { [weak self] context in
-            // 关键：只能读 completion 传进来的 `context`，绝不能再碰外层的 `coordinator`。
-            // 系统在这次回调返回后即开始回收转场上下文，之后再对它发消息就是野指针。
-            // iOS 27 的指针认证（PAC）会直接判定失败并抛 SIGSEGV，
-            // 崩溃栈即 `_dispatch_call_block_and_release → objc_msgSend`。
-            //
-            // v0.9.3 曾把这一步放进 DispatchQueue.main.async 里延迟一跳去读
-            // `coordinator.isCancelled`，等于给系统留出充分的回收时间——每次转屏必崩。
-            //
-            // `context.isCancelled` 在回调期间保证有效，且 completion 本身就在主线程，
-            // 不需要再切队列，改成同步落定。
+            // 只能读 completion 传进来的 context，绝不能再碰外层的 coordinator。
+            // iOS 27 PAC 会对已回收的转场上下文直接判 SIGSEGV（v0.9.3 崩溃根因）。
             let cancelled = context.isCancelled
             let quarter = abs(abs(delta) - .pi / 2) < 0.2
             MainActor.assumeIsolated {
@@ -146,18 +153,53 @@ final class RotationBridge: ObservableObject {
             self.isTransitioning = true
             self.camera?.freezePreviewRotation()
             container.beginCounterRotation()
-            let finalControl = self.controlAngle - Double(delta)
+            let startControl = self.controlAngle
+            let finalControl = startControl - Double(delta)
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.angleDriver?.transform = .identity
+            CATransaction.commit()
+
             UIView.animate(withDuration: 0.35, delay: 0,
                            options: [.curveEaseInOut, .beginFromCurrentState]) {
-                container.setCounterTransform(angle: -delta)
-            } completion: { _ in
-                MainActor.assumeIsolated {
-                    let quarter = abs(abs(delta) - .pi / 2) < 0.2
-                    self.finishCompensation(quarterTurn: quarter, finalControlAngle: finalControl)
-                }
+                self.angleDriver?.transform = CGAffineTransform(rotationAngle: delta)
             }
-            withAnimation(.easeInOut(duration: 0.35)) {
-                self.controlAngle = finalControl
+            self.startDisplayLink(startControl: startControl)
+            // 兜底路径没有协调器的 completion，按同 duration 落定
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.36) { [weak self] in
+                self?.finishCompensation(quarterTurn: abs(abs(delta) - .pi / 2) < 0.2,
+                                         finalControlAngle: finalControl)
+            }
+        }
+    }
+
+    // MARK: - 逐帧同步控件角（与窗口完全同一条曲线）
+
+    private func startDisplayLink(startControl: Double) {
+        displayStartControl = startControl
+        stopDisplayLink()
+        let link = CADisplayLink(target: self, selector: #selector(syncControlAngle))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+    }
+
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc nonisolated private func syncControlAngle() {
+        MainActor.assumeIsolated {
+            guard isTransitioning else { return }
+            guard let driver = angleDriver else { return }
+            // presentation() 是动画事务里正在逐帧插值的真实 transform；
+            // 若尚未起步则回退到 model transform。
+            let t = driver.layer.presentation()?.transform ?? driver.transform
+            let theta = atan2(t.b, t.a)
+            let target = displayStartControl - Double(theta)
+            if abs(target - controlAngle) > 0.001 {
+                controlAngle = target
             }
         }
     }
@@ -166,12 +208,17 @@ final class RotationBridge: ObservableObject {
 
     private func finishCompensation(quarterTurn: Bool, finalControlAngle: Double) {
         guard isTransitioning else { return }
-        // 容器归零与连接角切换在同一帧完成（禁动画），净旋转变化为 0，画面不跳
+        stopDisplayLink()
+
+        // 预览容器 transform 始终为 identity，无需归零；
+        // 落定只做几何转置 + 连接角切换，与系统窗口 transform 归零同帧抵消。
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        angleDriver?.transform = .identity
         previewContainer?.finishCounterRotation(quarterTurn: quarterTurn)
         camera?.commitPreviewRotationAfterTransition()
         CATransaction.commit()
+
         controlAngle = finalControlAngle
         isTransitioning = false
         lastOrientation = currentOrientation()
@@ -220,7 +267,6 @@ final class ProbeAnchorView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         guard let w = window else { return }
-        // 视图层级操作必须在主线程；didMoveToWindow 不保证已在主线程
         if Thread.isMainThread {
             MainActor.assumeIsolated { RotationBridge.shared.install(in: w) }
         } else {

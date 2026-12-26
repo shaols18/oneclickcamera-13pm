@@ -36,8 +36,11 @@ targets:
       path: OneClickCamera/Info.plist
       properties:
         CFBundleDisplayName: 一键拍照 13PM
-        CFBundleShortVersionString: "0.10.4"
-        CFBundleVersion: "104"
+        CFBundleShortVersionString: "0.11.0"
+        CFBundleVersion: "111"
+        # v0.11.0 去头：相机启动即隐藏状态栏，与 iPhone 原生相机一致
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: false
         NSCameraUsageDescription: "用于一键套用场景参数并拍照，照片仅保存在本机相册，不上传网络。"
         NSPhotoLibraryAddUsageDescription: "用于把拍摄的照片保存到相册，不读取其余照片。"
         NSPhotoLibraryUsageDescription: "用于把拍摄的照片保存到相册。"

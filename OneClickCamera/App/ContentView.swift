@@ -3,11 +3,11 @@ import UIKit
 import AVFoundation
 import CoreMotion
 
-// MARK: - 预览层容器（v0.9：中心基准坐标 + 转场反向抵消）
+// MARK: - 预览层容器（v0.11：中心基准坐标 + 随系统窗口连续旋转）
 
 /// 裁剪到屏幕边界的外壳，防止转场时放大的对角容器露出屏幕外。
-/// 黑边与压暗提示放在 spinView 内（与 previewLayer 共享反向旋转），
-/// 这样转场中黑边不会斜着扫过画面。
+/// 黑边与压暗提示放在 spinView 内（与 previewLayer 共享同一坐标系），
+/// 随系统窗口连续旋转，与 iPhone 原生相机一致。
 final class PreviewClippingView: UIView {
     let spinView: CameraPreviewContainer
 
@@ -70,9 +70,8 @@ final class CameraPreviewContainer: UIView {
         previewLayer.videoGravity = .resizeAspectFill
         layer.addSublayer(backdropLayer)
 
-        // 所有压暗/网格与两层预览同处此容器（共享反向旋转）：
-        // 若留在 SwiftUI 层，转场时它会随窗口正转而画面在反旋，
-        // 一道斜黑边会扫过画面，就是用户说的「闪动」。
+        // 所有压暗/网格与两层预览同处此容器（共享同一坐标系）：
+        // 若留在 SwiftUI 层独立重排，转场时会与画面错帧，出现斜黑边扫过画面。
         barLayer.fillColor = UIColor.black.withAlphaComponent(0.58).cgColor
         barLayer.fillRule = .evenOdd
         layer.addSublayer(barLayer)
@@ -206,32 +205,19 @@ final class CameraPreviewContainer: UIView {
         CATransaction.commit()
     }
 
-    /// 转场开始：只打标记。容器自启动起就是对角线正方形，旋转期间始终盖满全屏，
-    /// 无需任何 resize。
+    /// 转场开始：只冻结几何，不做任何反旋。
+    /// 容器自启动起就是对角线正方形，随系统窗口 transform 连续旋转期间始终盖满全屏。
     func beginCounterRotation() {
         geometryFrozen = true
     }
 
-    /// 反向旋转：容器已足够大，只需纯旋转。纯旋转不改变尺寸，起止两帧无缩放跳变。
-    func setCounterTransform(angle: CGFloat) {
-        transform = CGAffineTransform(rotationAngle: angle)
-    }
-
-    /// 转场落定：transform 归零、画面尺寸转置、连接角切换必须在同一帧同一事务完成，
-    /// 净旋转变化为 0，画面才不跳。
+    /// 转场落定：几何转置与连接角切换在同一帧同一事务完成，与系统窗口
+    /// transform 归零严格抵消（窗口旋转 -delta + 连接角变化 +delta = 0），
+    /// 画面不跳。v0.10.4 曾额外施加 -delta 反旋再在本帧归零，
+    /// 等于把 90° 压到最后一帧一次性甩出，正是「一抖」的根因，本版已彻底移除。
     ///
-    /// 为什么尺寸可以直接转置：取景层按**传感器比例**内接于屏幕
-    /// （v0.9.7），传感器在竖持是 3:4、横持是 4:3，两者互为倒数，
-    /// 对同一块屏幕做 fit 得到的矩形恰好是原宽高互换。
-    /// 已逐项验算（428×926 屏幕）：
-    ///   竖持 t = 3/4 → 428×570.67；横持 t = 4/3 → 570.67×428
-    /// 转置后视频按 resizeAspectFill 铺进新矩形时，视频比例与新矩形比例一致，
-    /// **缩放系数保持 1**，所以画面不会放大或缩小，只是换了一个朝向的裁切窗口。
-    ///
-    /// 为什么必须"瞬切"而不是平滑变形：画幅从竖条变横条时，aspectFill 的铺满
-    /// 系数会随中间形状连续变化（半途接近正方形时会被放大约 1.33 倍），
-    /// 任何渐变都会表现为一次可见的缩放。原生相机也是在一次转动里完成换形，
-    /// 靠旋转本身的运动掩盖这一帧，因此这里同样用同帧原子切换。
+    /// 尺寸可以直接转置：竖屏 4:3 为 428×570.67、横屏为 570.67×428，互为转置，
+    /// resizeAspectFill 的缩放系数保持 1，只有裁切窗口换了朝向。
     /// - Parameter quarterTurn: 是否发生了 90°/270° 转动（180° 与取消转场均不转置）
     func finishCounterRotation(quarterTurn: Bool) {
         if let s = superview?.bounds.size, s.width > 1, s.height > 1 { normalSize = s }
@@ -244,7 +230,7 @@ final class CameraPreviewContainer: UIView {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        transform = .identity
+        // 容器全程不施加 transform，随系统窗口一起连续旋转
         // 容器始终是对角线正方形：横竖屏的 hypot 相同，尺寸前后完全一致，无 resize
         applyCenterBasedSize(boundsSize(for: normalSize))
         updateLayerFrames()
@@ -804,10 +790,11 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
 
-                // v0.10.3：控件层与画面彻底分离为两套坐标系。
-                //  · 预览 / 压暗 / 九宫格：跟随系统旋转 + 转场反旋补偿 → 相对世界不动；
-                //  · 控件层：永远按机身竖屏逻辑坐标 (428×926) 布局，抵消系统的正立旋转，
+                // v0.11.0：控件层与预览共用同一条系统转场曲线，各自方向不同。
+                //  · 预览 / 压暗 / 九宫格：随系统窗口连续转 90°，连接角同帧补偿 → 相对世界稳定；
+                //  · 控件层：永远按机身竖屏逻辑坐标 (428×926) 布局，逐帧取反窗口的实时旋转角，
                 //    于是按钮留在机身原地、字体跟机身转 90°，与原生相机横屏一致。
+                // 两者都取自同一系统窗口动画，不再有第二条独立曲线。
                 controlLayer(viewSize: viewSize)
             }
             .onAppear {
