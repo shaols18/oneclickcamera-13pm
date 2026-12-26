@@ -195,7 +195,8 @@ final class RotationBridge: ObservableObject {
             guard let driver = angleDriver else { return }
             // presentation() 是动画事务里正在逐帧插值的真实 transform；
             // 若尚未起步则回退到 model transform。
-            let t = driver.layer.presentation()?.transform ?? driver.transform
+            let t3 = driver.layer.presentation()?.transform ?? driver.layer.transform
+            let t = CATransform3DGetAffineTransform(t3)
             let theta = atan2(t.b, t.a)
             let target = displayStartControl - Double(theta)
             if abs(target - controlAngle) > 0.001 {
