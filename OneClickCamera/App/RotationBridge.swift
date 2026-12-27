@@ -9,8 +9,9 @@ import CoreMotion
 ///   · phi = 机身顺时针重力角（竖持 0，顺时针横持 +π/2）；
 ///   · 预览连接角恒定 90°（WWDC23 10106 竖屏锁定相机配方），世界相对重力正立
 ///     由连接角单独保证；spinView 绝不施加 -phi 旋转，否则横持视角景物再歪 90°；
-///   · 顶部图标 / 三个变焦档位 transform = -phi，各自钉在竖屏位置原地转 90°，
-///     经系统窗口合成后相对用户正立可读，位置全程零位移；
+///   · 顶部图标 / 三个变焦档位 / EV 滑块 / 水平仪基底统一取离散吸附角 -snappedAngle，
+///     各自钉在竖屏位置原地一次切 90°、落定后固定不跟手摆动；
+///     连续 displayAngle 只用于覆盖层转场淡入淡出（水平仪实线另按 level.roll 实时摆动）；
 ///   · 九宫格 / 压暗由固定覆盖层绘制，帧缓冲内成片区恒为居中矩形（不转置），
 ///     转场中按偏离整档角度淡出、落定淡入；
 ///   · 拍照连接角 = 90° - targetQuarter*90°，由滞回象限独立保证成片方向正确。
@@ -36,8 +37,9 @@ final class RotationBridge: ObservableObject {
     }
     private var rotatingHosts: [WeakView] = []
 
-    /// 象限（0/±1/±2）：仅用于拍照角与水平仪参考，非逐帧显示角
-    private(set) var targetQuarter: Int = 0
+    /// 象限（0/±1/±2）：离散吸附角，驱动控件固定朝向与世界水平仪基准；
+    /// 跨阈值才切换一次，@Published 让 EV 滑块位置等布局同步更新。
+    @Published private(set) var targetQuarter: Int = 0
     var snappedAngle: Double { Double(targetQuarter) * (.pi / 2) }
     private(set) var isTransitioning = false
 
@@ -158,17 +160,22 @@ final class RotationBridge: ObservableObject {
 
     private func applyDisplayAngle() {
         // v0.11.11：预览连接角恒 90°，系统窗口合成已抵消机身旋转，
-        // 因此预览容器绝不旋转（只保持 identity），仅顶部图标 / 变焦档位转 -phi。
-        let angle = CGFloat(-displayAngle)
+        // 因此预览容器绝不旋转（只保持 identity）。
+        // v0.11.13：所有控件宿主（顶部图标 / 变焦三档 / EV 滑块 / 水平仪基底）
+        // 统一用离散吸附角 -snappedAngle，跨阈值一次切 90°、落定后固定不随手摆动；
+        // 连续 displayAngle 只传给覆盖层做转场淡入淡出。
+        let hostAngle = CGFloat(-snappedAngle)
+        let hostTransform = CGAffineTransform(rotationAngle: hostAngle)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if previewContainer?.transform != .identity {
             previewContainer?.transform = .identity
         }
-        clippingView?.applyRotation(angle: angle)
-        // v0.11.12：顶部三图标与三个变焦档完全同构，统一只做原地旋转、零位移。
+        clippingView?.applyRotation(angle: CGFloat(-displayAngle))
         for box in rotatingHosts {
-            box.view?.transform = CGAffineTransform(rotationAngle: angle)
+            if box.view?.transform != hostTransform {
+                box.view?.transform = hostTransform
+            }
         }
         CATransaction.commit()
     }
@@ -176,7 +183,7 @@ final class RotationBridge: ObservableObject {
     private func applyDisplayAngle(to view: UIView) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        view.transform = CGAffineTransform(rotationAngle: CGFloat(-displayAngle))
+        view.transform = CGAffineTransform(rotationAngle: CGFloat(-snappedAngle))
         CATransaction.commit()
     }
 

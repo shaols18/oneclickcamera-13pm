@@ -780,21 +780,35 @@ struct ContentView: View {
                             .position(x: x, y: y)
                             .allowsHitTesting(false)
 
+                        // v0.11.13：EV 滑块按吸附象限绕对焦框中心原地旋转，
+                        // 与顶部图标 / 变焦三档同构 —— 横持时滑块在用户视角仍在框右侧、
+                        // 滑杆与数字相对用户正立，而不是和竖屏一样横躺。
                         let sliderW: CGFloat = 48
                         let sliderH: CGFloat = 152
-                        let loY = c.minY + sliderH / 2 + 6
-                        let hiY = c.maxY - sliderH / 2 - 6
-                        let clampedY = loY <= hiY ? min(max(y, loY), hiY) : c.midY
-                        let preferRight = x < c.midX
-                        let rawX = x + (preferRight ? 64 : -64)
-                        let clampedX = min(max(rawX, c.minX + sliderW / 2 + 6),
-                                           c.maxX - sliderW / 2 - 6)
+                        let phi = rotationBridge.snappedAngle
+                        let rot = CGAffineTransform(rotationAngle: CGFloat(-phi))
+                        let offset = CGPoint(x: x < c.midX ? 64 : -64, y: 0).applying(rot)
+                        let rawX = x + offset.x
+                        let rawY = y + offset.y
+                        // 旋转后的外接半宽/半高，保证滑块任意象限都不越出成片区
+                        let halfW = (sliderW * abs(CGFloat(cos(phi))) + sliderH * abs(CGFloat(sin(phi)))) / 2
+                        let halfH = (sliderW * abs(CGFloat(sin(phi))) + sliderH * abs(CGFloat(cos(phi)))) / 2
+                        let loY = c.minY + halfH + 6
+                        let hiY = c.maxY - halfH - 6
+                        let clampedY = loY <= hiY ? min(max(rawY, loY), hiY) : c.midY
+                        let loX = c.minX + halfW + 6
+                        let hiX = c.maxX - halfW - 6
+                        let clampedX = loX <= hiX ? min(max(rawX, loX), hiX) : c.midX
 
-                        VerticalEVSlider(value: $evDelta, onInteract: { camera.keepFocusIndicatorVisible() })
-                            .position(x: clampedX, y: clampedY)
-                            .onChange(of: evDelta) { new in
-                                if let p = selectedPreset { camera.setLiveEV(new, preset: p) }
-                            }
+                        RotatingIconHost(content:
+                            VerticalEVSlider(value: $evDelta,
+                                             onInteract: { camera.keepFocusIndicatorVisible() })
+                        )
+                        .frame(width: sliderW, height: sliderH)
+                        .position(x: clampedX, y: clampedY)
+                        .onChange(of: evDelta) { new in
+                            if let p = selectedPreset { camera.setLiveEV(new, preset: p) }
+                        }
                     }
                     .ignoresSafeArea()
                 }
