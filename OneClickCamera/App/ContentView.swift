@@ -46,16 +46,19 @@ final class PreviewClippingView: UIView {
         overlay.setBaseSizes(preview: preview, crop: crop)
     }
 
-    /// 由 RotationBridge 每帧直调：只设 spinView.transform（-phi，画面逆时针补偿，世界正立）。
-    /// 覆盖层随偏离整档的角度连续淡出/淡入（约 17° 内淡入），
-    /// 帧缓冲内成片区恒为居中矩形（不转置），既不斜转、也无末帧硬跳。
+    /// 由 RotationBridge 每帧直调。
     ///
-    /// v0.11.10 更正：overlay 必须永不旋转。
-    /// 帧缓冲中按竖屏画幅居中的 crop，在用户横持视角（帧缓冲整体顺时针转 90° 看）
-    /// 自动变成横屏画幅，且九宫格正好是横屏画幅的 1/3、2/3；
-    /// 若让 overlay 再跟画面转 -phi，横持视角里格线会错开（4:3/1:1/16:9 全部验证过）。
+    /// v0.11.11 定案（WWDC23 10106 竖屏锁定相机配方 + 横持真机像素量测）：
+    /// 预览连接角恒定 90°，系统已把竖屏窗口按机身姿态合成到物理屏幕，
+    /// 因此「世界相对重力正立」由连接角单独保证，spinView **绝不旋转**；
+    /// 再给 spinView 施加 -phi 会造成二次旋转，横持时景物相对用户歪 90°。
+    /// overlay 同样永不旋转：帧缓冲内竖屏居中的 crop，在用户横持视角里
+    /// 自动成为横屏居中的 4:3 / 1:1 / 16:9 画幅，九宫格正好是 1/3、2/3。
+    /// 转场中只按偏离整档角度淡出/淡入覆盖层。
     func applyRotation(angle: CGFloat) {
-        spinView.transform = CGAffineTransform(rotationAngle: angle)
+        if spinView.transform != .identity {
+            spinView.transform = .identity
+        }
         let a = Double(abs(angle))
         let quarter = (a / (.pi / 2)).rounded()
         let dist = abs(a - quarter * (.pi / 2))

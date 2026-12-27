@@ -5,13 +5,13 @@ import CoreMotion
 
 /// v0.11.5 旋转架构：窗口锁定竖屏 + CoreMotion 单角实时跟手自驱。
 ///
-/// 角度符号（v0.11.6 定案，纠正 v0.11.5 的误改）：
+/// 角度符号（v0.11.11 定案，纠正 v0.11.6 的预览二次旋转误判）：
 ///   · phi = 机身顺时针重力角（竖持 0，顺时针横持 +π/2）；
-///   · 预览画面固定在机身坐标系里（随手机一起转），要让世界相对用户正立，
-///     帧缓冲里必须逆时针转 -phi —— 预览容器 / 旋转容器 / 顶部图标 / 变焦档位
-///     全部 transform = -phi（与 v0.11.3/0.11.4 一致，用户已确认图标方向正确）；
+///   · 预览连接角恒定 90°（WWDC23 10106 竖屏锁定相机配方），世界相对重力正立
+///     由连接角单独保证；spinView 绝不施加 -phi 旋转，否则横持视角景物再歪 90°；
+///   · 顶部图标 / 变焦档位 transform = -phi，在机身原地转 90°，
+///     经系统窗口合成后相对用户正立可读；
 ///   · 变焦档位行随 |sin phi| 沿机身纵向让位，旋转后与快门保持恒定 30pt 间距，不压快门；
-///   · 预览连接角恒定 90°、全程零切换；
 ///   · 九宫格 / 压暗由固定覆盖层绘制，帧缓冲内成片区恒为居中矩形（不转置），
 ///     转场中按偏离整档角度淡出、落定淡入；
 ///   · 拍照连接角 = 90° - targetQuarter*90°，由滞回象限独立保证成片方向正确。
@@ -167,29 +167,36 @@ final class RotationBridge: ObservableObject {
         if abs(goal - displayAngle) < 0.0004 { displayAngle = goal }
 
         isTransitioning = abs(displayAngle - (displayAngle / (.pi / 2)).rounded() * (.pi / 2)) > 0.012
+        // iOS 可能在机身转向时把预览连接角改回 RotationCoordinator 的姿态角
+        // （横持真机实测被改成 0°，与 -phi 补偿叠加后世界相对用户歪 90°）；
+        // 逐帧重申 90°，不改变数值时只是读取，零开销。
+        camera?.enforcePreviewAngle()
         applyDisplayAngle()
     }
 
     // MARK: - 应用变换（纯 UIKit，无 SwiftUI 重绘）
 
     private func applyDisplayAngle() {
-        // 画面固定在机身坐标系，随机身一起转；帧缓冲里统一逆时针转 -phi，
-        // 世界相对用户正立、顶部图标 / 变焦档位横躺可读。
+        // v0.11.11：预览连接角恒 90°，系统窗口合成已抵消机身旋转，
+        // 因此预览容器绝不旋转（只保持 identity），仅顶部图标 / 变焦档位转 -phi。
         let angle = CGFloat(-displayAngle)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        previewContainer?.transform = CGAffineTransform(rotationAngle: angle)
+        if previewContainer?.transform != .identity {
+            previewContainer?.transform = .identity
+        }
         clippingView?.applyRotation(angle: angle)
         for box in rotatingHosts {
             box.view?.transform = CGAffineTransform(rotationAngle: angle)
         }
         if let z = zoomHost {
-            // v0.11.10：让位写进 transform 的平移分量，绝不改 z.center。
-            // z 现在是 RotatingIconHost 内部子视图（外层 anchor 才归 SwiftUI 布局），
-            // 因此平移不会被 .position/.frame 反算抵消。
-            // T * R：先绕自身中心旋转，再在父坐标系沿 y 上移让位。
+            // v0.11.11：UIKit 的 concatenating 按行向量右乘（p * t1 * t2），
+            // 所以必须先 R 后 T，才能让 (0,-68pt) 让位留在父坐标系沿 y 上移；
+            // v0.11.10 写成 slide.concatenating(rotation) 导致平移被旋转成
+            // +x 66pt，横持时变焦行整体偏到快门右侧而不是快门正上方。
+            let rot = CGAffineTransform(rotationAngle: angle)
             let slide = CGAffineTransform(translationX: 0, y: -zoomSlide())
-            z.transform = slide.concatenating(CGAffineTransform(rotationAngle: angle))
+            z.transform = rot.concatenating(slide)
         }
         CATransaction.commit()
     }

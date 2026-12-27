@@ -175,6 +175,35 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         CATransaction.commit()
     }
 
+    /// 竖屏锁定窗口的预览连接角必须恒为 90°（WWDC23 10106）。
+    /// iOS 在机身转向时可能把它重置为 RotationCoordinator 的姿态角（0/90/180/270），
+    /// 与窗口合成二次叠加后横持景物会歪 90°；逐帧核对并即时拉回，
+    /// 已是 90° 时只读不写，不影响逐帧性能。
+    func enforcePreviewAngle() {
+        var needsCommit = false
+        for conn in [previewLayer.connection, backdropLayer.connection].compactMap({ $0 }) {
+            if #available(iOS 17.0, *) {
+                guard conn.isVideoRotationAngleSupported(90) else { continue }
+                if conn.videoRotationAngle != 90 {
+                    if !needsCommit {
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        needsCommit = true
+                    }
+                    conn.videoRotationAngle = 90
+                }
+            } else if conn.isVideoOrientationSupported, conn.videoOrientation != .portrait {
+                if !needsCommit {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    needsCommit = true
+                }
+                conn.videoOrientation = .portrait
+            }
+        }
+        if needsCommit { CATransaction.commit() }
+    }
+
     /// 拍照角由 CoreMotion 的物理方向独立驱动（预览角保持 90° 不变）。
     /// 只在 90° 象限吸附时调用，因此不会逐帧触发 SwiftUI 重绘。
     func setPhysicalCaptureAngle(_ angle: CGFloat, isLandscape: Bool) {
