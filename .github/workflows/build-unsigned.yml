@@ -7,9 +7,10 @@ on:
 
 jobs:
   build:
-    # 2026-12-27：macos-15(arm64) 与 macos-13 都排队 4h+ 未抢到（runner 容量不足），
-    # 改试 macos-14(M1) 池。
-    runs-on: macos-14
+    # 2026-12-27：macos-15 排队 15 分钟被刷、macos-13 排队 4h 不给机器、
+    # macos-14 立即报 "configuration not supported"（疑似账号所在 runner 区域池异常）。
+    # 最后再试 macos-latest。
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
 
