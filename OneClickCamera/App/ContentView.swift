@@ -124,9 +124,16 @@ private final class FrameOverlayView: UIView {
         let cr = CGRect(x: center.x - c.width / 2, y: center.y - c.height / 2,
                         width: c.width, height: c.height)
 
+        // v0.11.7：anchorPoint 与 position 必须成对。
+        // CAShapeLayer 默认 anchorPoint = (0.5, 0.5)，此时 position 指的是「图层中心」在
+        // 父层坐标系里的位置；position = .zero 会把中心钉在视图左上角，
+        // 图层只剩右下四分之一可见 → 压暗/黑边/九宫格整体跑到左上角四分之一处。
+        // 改成 anchorPoint = .zero + position = .zero + bounds 原点归零，
+        // 图层坐标与视图坐标 1:1 重合，路径按视图坐标绘制即所见即所得。
         func align(_ l: CAShapeLayer) {
-            l.bounds = big
+            l.anchorPoint = .zero
             l.position = .zero
+            l.bounds = CGRect(origin: .zero, size: bounds.size)
         }
 
         CATransaction.begin()
