@@ -7,10 +7,9 @@ on:
 
 jobs:
   build:
-    # 2026-12-27：macos-15 排队 15 分钟被刷、macos-13 排队 4h 不给机器、
-    # macos-14 立即报 "configuration not supported"（疑似账号所在 runner 区域池异常）。
-    # 最后再试 macos-latest。
-    runs-on: macos-latest
+    # 2026-12-27：arm64 池全天容量受限（官方注释确认），连续 9 次排队 25 分钟被刷。
+    # 改用 macos-15-intel：独立 Intel 容量池，Xcode 16.x 仍在。
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
