@@ -9,9 +9,8 @@ import CoreMotion
 ///   · phi = 机身顺时针重力角（竖持 0，顺时针横持 +π/2）；
 ///   · 预览连接角恒定 90°（WWDC23 10106 竖屏锁定相机配方），世界相对重力正立
 ///     由连接角单独保证；spinView 绝不施加 -phi 旋转，否则横持视角景物再歪 90°；
-///   · 顶部图标 / 变焦档位 transform = -phi，在机身原地转 90°，
-///     经系统窗口合成后相对用户正立可读；
-///   · 变焦档位行随 |sin phi| 沿机身纵向让位，旋转后与快门保持恒定 30pt 间距，不压快门；
+///   · 顶部图标 / 三个变焦档位 transform = -phi，各自钉在竖屏位置原地转 90°，
+///     经系统窗口合成后相对用户正立可读，位置全程零位移；
 ///   · 九宫格 / 压暗由固定覆盖层绘制，帧缓冲内成片区恒为居中矩形（不转置），
 ///     转场中按偏离整档角度淡出、落定淡入；
 ///   · 拍照连接角 = 90° - targetQuarter*90°，由滞回象限独立保证成片方向正确。
@@ -36,12 +35,6 @@ final class RotationBridge: ObservableObject {
         init(_ v: UIView) { view = v }
     }
     private var rotatingHosts: [WeakView] = []
-
-    /// 变焦档位行：旋转 90° 后纵向占满整行长度（182pt），必须随旋转沿机身纵向让位，
-    /// 才能与快门保持恒定间距、不被快门盖住。
-    private weak var zoomHost: UIView?
-    private var zoomBaseCenter: CGPoint = .zero
-    private var zoomRowSize: CGSize = .zero
 
     /// 象限（0/±1/±2）：仅用于拍照角与水平仪参考，非逐帧显示角
     private(set) var targetQuarter: Int = 0
@@ -98,19 +91,6 @@ final class RotationBridge: ObservableObject {
 
     func unregisterRotatingHost(_ view: UIView) {
         rotatingHosts.removeAll { $0.view == nil || $0.view === view }
-    }
-
-    /// 变焦档位行注册：baseCenter 为竖屏静止时的中心（与 SwiftUI .position 一致），
-    /// rowSize 为整行尺寸（182×46）。旋转时中心沿 y 让位，保证与快门恒定间距。
-    func registerZoomHost(_ view: UIView, baseCenter: CGPoint, rowSize: CGSize) {
-        zoomHost = view
-        zoomBaseCenter = baseCenter
-        zoomRowSize = rowSize
-        applyDisplayAngle()
-    }
-
-    func unregisterZoomHost(_ view: UIView) {
-        if zoomHost === view { zoomHost = nil }
     }
 
     // MARK: - 重力 → 连续角（实时跟手）
@@ -186,28 +166,11 @@ final class RotationBridge: ObservableObject {
             previewContainer?.transform = .identity
         }
         clippingView?.applyRotation(angle: angle)
+        // v0.11.12：顶部三图标与三个变焦档完全同构，统一只做原地旋转、零位移。
         for box in rotatingHosts {
             box.view?.transform = CGAffineTransform(rotationAngle: angle)
         }
-        if let z = zoomHost {
-            // v0.11.11：UIKit 的 concatenating 按行向量右乘（p * t1 * t2），
-            // 所以必须先 R 后 T，才能让 (0,-68pt) 让位留在父坐标系沿 y 上移；
-            // v0.11.10 写成 slide.concatenating(rotation) 导致平移被旋转成
-            // +x 66pt，横持时变焦行整体偏到快门右侧而不是快门正上方。
-            let rot = CGAffineTransform(rotationAngle: angle)
-            let slide = CGAffineTransform(translationX: 0, y: -zoomSlide())
-            z.transform = rot.concatenating(slide)
-        }
         CATransaction.commit()
-    }
-
-    /// 变焦行旋转后纵向半高 = (h/2)|cos φ| + (w/2)|sin φ|；
-    /// 让位量 = 该半高 − 静止半高（竖屏 0，横屏 68pt），使行底边与快门恒距 30pt。
-    private func zoomSlide() -> CGFloat {
-        let size = zoomRowSize.width > 1 ? zoomRowSize : CGSize(width: 182, height: 46)
-        let a = abs(displayAngle)
-        let halfExtent = size.height / 2 * abs(cos(a)) + size.width / 2 * abs(sin(a))
-        return halfExtent - size.height / 2
     }
 
     private func applyDisplayAngle(to view: UIView) {

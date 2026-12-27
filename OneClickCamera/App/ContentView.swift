@@ -285,15 +285,11 @@ struct PreviewView: UIViewRepresentable {
     }
 }
 
-/// 顶部单个图标的 UIKit 旋转宿主。
+/// 单个图标/变焦档的 UIKit 旋转宿主（v0.11.12 统一实现）。
 /// 位置固定在机身竖屏原地，RotationBridge 每帧直设 UIView.transform = -phi，
-/// 于是图标与文字随机身转 90°、零 SwiftUI 重绘。
-/// 变焦档位行（zoomBaseCenter != nil）走 registerZoomHost：旋转时中心沿 y 让位，
-/// 保证转 90° 后仍与快门保持恒定间距、不压快门。
+/// 于是字面随机身转 90°、中心绝不位移、零 SwiftUI 重绘。
 struct RotatingIconHost<Content: View>: UIViewRepresentable {
     let content: Content
-    var zoomBaseCenter: CGPoint? = nil
-    var zoomRowSize: CGSize = .zero
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -319,32 +315,23 @@ struct RotatingIconHost<Content: View>: UIViewRepresentable {
         anchor.addSubview(host)
         context.coordinator.hosting = hc
         context.coordinator.host = host
-        if let base = zoomBaseCenter {
-            RotationBridge.shared.registerZoomHost(host, baseCenter: base, rowSize: zoomRowSize)
-        } else {
-            RotationBridge.shared.registerRotatingHost(host)
-        }
+        RotationBridge.shared.registerRotatingHost(host)
         return anchor
     }
 
     func updateUIView(_ anchor: UIView, context: Context) {
         guard let host = context.coordinator.host else { return }
-        // transform 非 identity 时不能用 frame（UIKit 会反算 center 抵消平移），
+        // transform 非 identity 时不能用 frame（UIKit 会反算 center），
         // 直接设未变换的 bounds + 局部 center。
         host.bounds = anchor.bounds
         host.center = CGPoint(x: anchor.bounds.midX, y: anchor.bounds.midY)
         context.coordinator.hosting?.rootView = content
-        if let base = zoomBaseCenter {
-            RotationBridge.shared.registerZoomHost(host, baseCenter: base, rowSize: zoomRowSize)
-        } else {
-            RotationBridge.shared.registerRotatingHost(host)
-        }
+        RotationBridge.shared.registerRotatingHost(host)
     }
 
     static func dismantleUIView(_ anchor: UIView, coordinator: Coordinator) {
         if let host = coordinator.host {
             RotationBridge.shared.unregisterRotatingHost(host)
-            RotationBridge.shared.unregisterZoomHost(host)
         }
     }
 
@@ -818,24 +805,29 @@ struct ContentView: View {
                 //  · 两者重合时线变黄并加长，表示已配平 —— 比单独一条线好用，
                 //    用户不用猜「现在歪多少」，一眼能看到两条线的夹角在收小。
                 if level.isActive {
-                    // 水平仪整组由 UIKit 宿主按连续角 -phi 直驱，
-                    // 不再用离散 snappedAngle 做 SwiftUI 旋转（消除吸附帧硬跳 90°）。
+                    // v0.11.12：水平仪整组由 UIKit 宿主按连续角 -phi 直驱，
+                    // 实线只相对基准虚线摆 level.roll（roll 已是「重力角 - snappedAngle」），
+                    // 绝不再叠加 snappedAngle —— 横持 90° 时会额外多转 90° 与虚线正交。
+                    // 线长按当前象限的有效画幅宽等比（竖屏 428pt / 横屏 571pt）。
+                    let levelSpan: CGFloat = abs(rotationBridge.targetQuarter) % 2 == 1
+                        ? geom.cropRect.height : geom.cropRect.width
+                    let levelScale = levelSpan / 428
                     RotatingIconHost(content:
                         ZStack {
                             // 基准虚线（世界水平）
-                            HStack(spacing: 6) {
+                            HStack(spacing: 6 * levelScale) {
                                 ForEach(0..<9, id: \.self) { _ in
                                     Rectangle()
                                         .fill(Color.white.opacity(0.35))
-                                        .frame(width: 14, height: 1)
+                                        .frame(width: 14 * levelScale, height: 1)
                                 }
                             }
 
                             // 倾斜指示线：相对世界水平的真实倾角
-                            let deg = (level.roll + rotationBridge.snappedAngle) * 180 / .pi
+                            let deg = level.roll * 180 / .pi
                             Rectangle()
                                 .fill(level.isLevel ? Color.yellow : Color.white.opacity(0.92))
-                                .frame(width: level.isLevel ? geom.cropRect.width * 0.5 : geom.cropRect.width * 0.34,
+                                .frame(width: levelSpan * (level.isLevel ? 0.5 : 0.34),
                                        height: level.isLevel ? 2.5 : 1.6)
                                 .rotationEffect(.degrees(deg))
                                 .shadow(color: .black.opacity(0.35), radius: 1.5)
@@ -1045,7 +1037,8 @@ struct ContentView: View {
     }
 
     /// 底部控件（留在机身底部原地）：
-    ///  · 变焦档位 `.5 / 1x / 3`：y = h - 249，整行套旋转宿主，自身转 -phi 横躺；
+    ///  · 变焦档位 `.5 / 1x / 3`：y = h - 249，三档各自独立旋转宿主（同顶部三图标），
+    ///    中心距 68pt，只转字面 -phi、位置永不位移；
     ///  · 快门 84pt 白圆：y = h - 154，右侧 y = h - 150 是设置齿轮（原六点位置）；
     ///  · 最底行：左相册、中间场景切换胶囊、右实时参数。
     private var bottomControlBar: some View {
@@ -1055,16 +1048,13 @@ struct ContentView: View {
         let safeBottom = Self.portraitSafeBottom
 
         return ZStack {
-            RotatingIconHost(content:
-                HStack(spacing: 22) {
-                    ForEach(LensKey.allCases) { compactLensButton($0, size: 46) }
-                }
-                .frame(width: 182, height: 46),
-                zoomBaseCenter: CGPoint(x: w / 2, y: h - 249),
-                zoomRowSize: CGSize(width: 182, height: 46)
-            )
-            .frame(width: 182, height: 46)
-            .position(x: w / 2, y: h - 249)
+            // v0.11.12：三档与顶部三图标同构 —— 各自独立 46×46 宿主钉在竖屏位置，
+            // 只转字面 -phi、位置绝不随旋转位移，不需要任何让位平移。
+            ForEach(Array(LensKey.allCases.indices), id: \.self) { idx in
+                RotatingIconHost(content: compactLensButton(LensKey.allCases[idx], size: 46))
+                    .frame(width: 46, height: 46)
+                    .position(x: w / 2 + CGFloat(idx - 1) * 68, y: h - 249)
+            }
 
             sizedShutterButton(84)
                 .position(x: w / 2, y: h - 154)
