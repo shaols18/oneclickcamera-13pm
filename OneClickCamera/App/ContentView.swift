@@ -35,7 +35,10 @@ final class PreviewClippingView: UIView {
         let s = bounds.size
         spinView.center = CGPoint(x: s.width / 2, y: s.height / 2)
         spinView.setScreenSize(s)
-        overlay.frame = bounds
+        // 覆盖层带旋转 transform：不能用 frame = bounds（UIKit 会把 frame 当作
+        // 旋转后的包围盒反算 bounds），改设未变换的 bounds + center。
+        overlay.bounds = bounds
+        overlay.center = CGPoint(x: s.width / 2, y: s.height / 2)
     }
 
     func updateGeometry(preview: CGSize, crop: CGSize) {
@@ -48,6 +51,8 @@ final class PreviewClippingView: UIView {
     /// 帧缓冲内成片区恒为居中矩形（不转置），既不斜转、也无末帧硬跳。
     func applyRotation(angle: CGFloat) {
         spinView.transform = CGAffineTransform(rotationAngle: angle)
+        // v0.11.8：覆盖层与画面同角旋转，九宫格/压暗始终与成片框对齐。
+        overlay.transform = CGAffineTransform(rotationAngle: angle)
         let a = Double(abs(angle))
         let quarter = (a / (.pi / 2)).rounded()
         let dist = abs(a - quarter * (.pi / 2))
@@ -60,10 +65,8 @@ final class PreviewClippingView: UIView {
     }
 }
 
-/// 固定的压暗与九宫格覆盖层：自身永不旋转。
-/// v0.11.5：窗口锁竖屏后，物理屏幕在帧缓冲里的成片区横竖都是同一个居中矩形
-/// （竖屏 4:3 = 428×571，横屏 4:3 只是同一个物理区域换个握持方向），
-/// 所以不再按象限转置——之前转置会让压暗边与九宫格在换象限时跳位。
+/// 压暗与九宫格覆盖层：v0.11.8 起与 spinView 同角 -phi 旋转，
+/// 保证九宫格 / 压暗带始终与画面世界对齐、横持时相对用户正立，且逐帧连续无跳位。
 private final class FrameOverlayView: UIView {
     private let barLayer = CAShapeLayer()
     private let dimLayer = CAShapeLayer()
@@ -118,22 +121,27 @@ private final class FrameOverlayView: UIView {
         let c = (baseCrop.width > 1 && baseCrop.height > 1) ? baseCrop : basePreview
 
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        let big = CGRect(x: -10, y: -10, width: bounds.width + 20, height: bounds.height + 20)
+        // v0.11.8：覆盖层与 spinView 同角旋转（保证九宫格/压暗始终与画面世界对齐、
+        // 横持时相对用户正立）。big 取屏幕对角线正方形，任意旋转角都盖满全屏。
+        let side = hypot(bounds.width, bounds.height) + 20
+        let big = CGRect(x: center.x - side / 2, y: center.y - side / 2,
+                         width: side, height: side)
         let f = CGRect(x: center.x - s.width / 2, y: center.y - s.height / 2,
                        width: s.width, height: s.height)
         let cr = CGRect(x: center.x - c.width / 2, y: center.y - c.height / 2,
                         width: c.width, height: c.height)
 
-        // v0.11.7：anchorPoint 与 position 必须成对。
-        // CAShapeLayer 默认 anchorPoint = (0.5, 0.5)，此时 position 指的是「图层中心」在
-        // 父层坐标系里的位置；position = .zero 会把中心钉在视图左上角，
-        // 图层只剩右下四分之一可见 → 压暗/黑边/九宫格整体跑到左上角四分之一处。
-        // 改成 anchorPoint = .zero + position = .zero + bounds 原点归零，
-        // 图层坐标与视图坐标 1:1 重合，路径按视图坐标绘制即所见即所得。
+        // v0.11.7 修复「压暗层跑到左上角四分之一」：
+        // CAShapeLayer 默认 anchorPoint = (0.5, 0.5)，此时 position 表示“图层中心”在父层的位置。
+        // 旧代码 position = .zero 却把 bounds 设成 big（原点 -10、尺寸 = 视图 +20），
+        // 于是图层 frame = position - anchorPoint×bounds.size = (-224, -473, 448, 946)，
+        // 可见区域只剩屏幕左上角 224×453pt —— 正是“左上角四分之一”。
+        // 现在 anchorPoint 归零、position = big 左上角、bounds 原点归零，
+        // 图层坐标系与视图坐标系 1:1 重合，路径按视图坐标绘制即所见即所得。
         func align(_ l: CAShapeLayer) {
             l.anchorPoint = .zero
-            l.position = .zero
-            l.bounds = CGRect(origin: .zero, size: bounds.size)
+            l.position = CGPoint(x: big.minX, y: big.minY)
+            l.bounds = CGRect(origin: .zero, size: big.size)
         }
 
         CATransaction.begin()

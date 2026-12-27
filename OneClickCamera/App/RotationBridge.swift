@@ -184,8 +184,12 @@ final class RotationBridge: ObservableObject {
             box.view?.transform = CGAffineTransform(rotationAngle: angle)
         }
         if let z = zoomHost {
-            z.transform = CGAffineTransform(rotationAngle: angle)
-            z.center = CGPoint(x: zoomBaseCenter.x, y: zoomBaseCenter.y - zoomSlide())
+            // v0.11.8：让位写进 transform 的平移分量，绝不改 z.center。
+            // SwiftUI 的 .position 在每次重绘时会把 center 写回竖屏基准值，
+            // 直接改 center 会被冲掉，导致横屏时 182pt 竖排档位压到快门上。
+            // T * R：先绕自身中心旋转，再在父坐标系沿 y 上移让位。
+            let slide = CGAffineTransform(translationX: 0, y: -zoomSlide())
+            z.transform = slide.concatenating(CGAffineTransform(rotationAngle: angle))
         }
         CATransaction.commit()
     }
