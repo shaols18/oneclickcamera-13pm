@@ -156,17 +156,11 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
     private func setConnectionAngle(_ conn: AVCaptureConnection?, angle: CGFloat) {
         guard let conn else { return }
-        if #available(iOS 17.0, *) {
-            // iOS 17+ 默认 automaticallyAdjustsVideoRotationAngle = true：
-            // 设备一横持，系统会自行改写连接角，再叠加 spinView 的 -phi 补偿，
-            // 世界画面就会多转一次 / 方向错乱。锁竖屏 + 单角补偿方案必须显式关掉。
-            conn.automaticallyAdjustsVideoRotationAngle = false
-            if conn.isVideoRotationAngleSupported(angle) {
-                conn.videoRotationAngle = angle
-                return
-            }
+        if #available(iOS 17.0, *), conn.isVideoRotationAngleSupported(angle) {
+            conn.videoRotationAngle = angle
+        } else {
+            conn.videoOrientation = videoOrientation(for: angle)
         }
-        conn.videoOrientation = videoOrientation(for: angle)
     }
 
     /// v0.11.3：窗口锁定竖屏，预览连接角恒为 90°、全程零切换；
