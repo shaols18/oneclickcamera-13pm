@@ -49,10 +49,13 @@ final class PreviewClippingView: UIView {
     /// 由 RotationBridge 每帧直调：只设 spinView.transform（-phi，画面逆时针补偿，世界正立）。
     /// 覆盖层随偏离整档的角度连续淡出/淡入（约 17° 内淡入），
     /// 帧缓冲内成片区恒为居中矩形（不转置），既不斜转、也无末帧硬跳。
+    ///
+    /// v0.11.10 更正：overlay 必须永不旋转。
+    /// 帧缓冲中按竖屏画幅居中的 crop，在用户横持视角（帧缓冲整体顺时针转 90° 看）
+    /// 自动变成横屏画幅，且九宫格正好是横屏画幅的 1/3、2/3；
+    /// 若让 overlay 再跟画面转 -phi，横持视角里格线会错开（4:3/1:1/16:9 全部验证过）。
     func applyRotation(angle: CGFloat) {
         spinView.transform = CGAffineTransform(rotationAngle: angle)
-        // v0.11.8：覆盖层与画面同角旋转，九宫格/压暗始终与成片框对齐。
-        overlay.transform = CGAffineTransform(rotationAngle: angle)
         let a = Double(abs(angle))
         let quarter = (a / (.pi / 2)).rounded()
         let dist = abs(a - quarter * (.pi / 2))
@@ -65,8 +68,9 @@ final class PreviewClippingView: UIView {
     }
 }
 
-/// 压暗与九宫格覆盖层：v0.11.8 起与 spinView 同角 -phi 旋转，
-/// 保证九宫格 / 压暗带始终与画面世界对齐、横持时相对用户正立，且逐帧连续无跳位。
+/// 压暗与九宫格覆盖层：自身永不旋转（只按偏离整档角度淡出/淡入）。
+/// 竖屏帧缓冲里的居中 crop，在用户横持视角里自然转成横屏居中 crop，
+/// 压暗由上下变左右、九宫格仍是画幅 1/3、2/3，与 iPhone 原生相机一致。
 private final class FrameOverlayView: UIView {
     private let barLayer = CAShapeLayer()
     private let dimLayer = CAShapeLayer()
@@ -121,8 +125,8 @@ private final class FrameOverlayView: UIView {
         let c = (baseCrop.width > 1 && baseCrop.height > 1) ? baseCrop : basePreview
 
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        // v0.11.8：覆盖层与 spinView 同角旋转（保证九宫格/压暗始终与画面世界对齐、
-        // 横持时相对用户正立）。big 取屏幕对角线正方形，任意旋转角都盖满全屏。
+        // big 取屏幕对角线正方形（v0.11.8 引入，便于转场中黑边仍盖满全屏）；
+        // 覆盖层本身不旋转，等比例居中 crop 即可在竖/横两种视角下正确压暗。
         let side = hypot(bounds.width, bounds.height) + 20
         let big = CGRect(x: center.x - side / 2, y: center.y - side / 2,
                          width: side, height: side)
@@ -290,7 +294,13 @@ struct RotatingIconHost<Content: View>: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
+    /// v0.11.10：SwiftUI 只布局 anchor（transform 恒为 identity），
+    /// 真正旋转/让位的 host 作为 anchor 子视图，由 RotationBridge 直设 transform。
+    /// 之前把 host 直接暴露给 SwiftUI，.position/.frame 布局会反算 center/bounds，
+    /// 抵消掉 transform 的平移分量 —— 横屏 68pt 让位完全失效，「3」被快门吞掉。
     func makeUIView(context: Context) -> UIView {
+        let anchor = UIView(frame: .zero)
+        anchor.backgroundColor = .clear
         let host = UIView(frame: .zero)
         host.backgroundColor = .clear
         let hc = UIHostingController(rootView: content)
@@ -303,31 +313,41 @@ struct RotatingIconHost<Content: View>: UIViewRepresentable {
             hc.view.topAnchor.constraint(equalTo: host.topAnchor),
             hc.view.bottomAnchor.constraint(equalTo: host.bottomAnchor)
         ])
+        anchor.addSubview(host)
         context.coordinator.hosting = hc
+        context.coordinator.host = host
         if let base = zoomBaseCenter {
             RotationBridge.shared.registerZoomHost(host, baseCenter: base, rowSize: zoomRowSize)
         } else {
             RotationBridge.shared.registerRotatingHost(host)
         }
-        return host
+        return anchor
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
+    func updateUIView(_ anchor: UIView, context: Context) {
+        guard let host = context.coordinator.host else { return }
+        // transform 非 identity 时不能用 frame（UIKit 会反算 center 抵消平移），
+        // 直接设未变换的 bounds + 局部 center。
+        host.bounds = anchor.bounds
+        host.center = CGPoint(x: anchor.bounds.midX, y: anchor.bounds.midY)
         context.coordinator.hosting?.rootView = content
         if let base = zoomBaseCenter {
-            RotationBridge.shared.registerZoomHost(uiView, baseCenter: base, rowSize: zoomRowSize)
+            RotationBridge.shared.registerZoomHost(host, baseCenter: base, rowSize: zoomRowSize)
         } else {
-            RotationBridge.shared.registerRotatingHost(uiView)
+            RotationBridge.shared.registerRotatingHost(host)
         }
     }
 
-    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
-        RotationBridge.shared.unregisterRotatingHost(uiView)
-        RotationBridge.shared.unregisterZoomHost(uiView)
+    static func dismantleUIView(_ anchor: UIView, coordinator: Coordinator) {
+        if let host = coordinator.host {
+            RotationBridge.shared.unregisterRotatingHost(host)
+            RotationBridge.shared.unregisterZoomHost(host)
+        }
     }
 
     final class Coordinator {
         var hosting: UIHostingController<Content>?
+        weak var host: UIView?
     }
 }
 

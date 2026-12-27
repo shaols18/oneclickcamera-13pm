@@ -184,9 +184,9 @@ final class RotationBridge: ObservableObject {
             box.view?.transform = CGAffineTransform(rotationAngle: angle)
         }
         if let z = zoomHost {
-            // v0.11.8：让位写进 transform 的平移分量，绝不改 z.center。
-            // SwiftUI 的 .position 在每次重绘时会把 center 写回竖屏基准值，
-            // 直接改 center 会被冲掉，导致横屏时 182pt 竖排档位压到快门上。
+            // v0.11.10：让位写进 transform 的平移分量，绝不改 z.center。
+            // z 现在是 RotatingIconHost 内部子视图（外层 anchor 才归 SwiftUI 布局），
+            // 因此平移不会被 .position/.frame 反算抵消。
             // T * R：先绕自身中心旋转，再在父坐标系沿 y 上移让位。
             let slide = CGAffineTransform(translationX: 0, y: -zoomSlide())
             z.transform = slide.concatenating(CGAffineTransform(rotationAngle: angle))
@@ -197,10 +197,10 @@ final class RotationBridge: ObservableObject {
     /// 变焦行旋转后纵向半高 = (h/2)|cos φ| + (w/2)|sin φ|；
     /// 让位量 = 该半高 − 静止半高（竖屏 0，横屏 68pt），使行底边与快门恒距 30pt。
     private func zoomSlide() -> CGFloat {
-        guard zoomRowSize.width > 1, zoomRowSize.height > 1 else { return 0 }
+        let size = zoomRowSize.width > 1 ? zoomRowSize : CGSize(width: 182, height: 46)
         let a = abs(displayAngle)
-        let halfExtent = zoomRowSize.height / 2 * abs(cos(a)) + zoomRowSize.width / 2 * abs(sin(a))
-        return halfExtent - zoomRowSize.height / 2
+        let halfExtent = size.height / 2 * abs(cos(a)) + size.width / 2 * abs(sin(a))
+        return halfExtent - size.height / 2
     }
 
     private func applyDisplayAngle(to view: UIView) {
