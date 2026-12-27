@@ -7,7 +7,10 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    # 2026-12-27：macos-15(arm64) 容量长期不足，排队 15 分钟后被 GitHub 直接判失败
+    # （The job was not acquired by Runner of type hosted）。改用 Intel 池 macos-13，
+    # Xcode 15 也能编译 Swift 5.9 / iOS 16 target。
+    runs-on: macos-13
     steps:
       - uses: actions/checkout@v4
 
