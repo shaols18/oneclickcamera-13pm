@@ -131,17 +131,18 @@ private final class FrameOverlayView: UIView {
         let cr = CGRect(x: center.x - c.width / 2, y: center.y - c.height / 2,
                         width: c.width, height: c.height)
 
-        // v0.11.7 修复「压暗层跑到左上角四分之一」：
-        // CAShapeLayer 默认 anchorPoint = (0.5, 0.5)，此时 position 表示“图层中心”在父层的位置。
-        // 旧代码 position = .zero 却把 bounds 设成 big（原点 -10、尺寸 = 视图 +20），
-        // 于是图层 frame = position - anchorPoint×bounds.size = (-224, -473, 448, 946)，
-        // 可见区域只剩屏幕左上角 224×453pt —— 正是“左上角四分之一”。
-        // 现在 anchorPoint 归零、position = big 左上角、bounds 原点归零，
-        // 图层坐标系与视图坐标系 1:1 重合，路径按视图坐标绘制即所见即所得。
+        // CALayer 坐标映射：锚点图层坐标 a = bounds.origin + anchorPoint × bounds.size，
+        // 该点放到父层的 position 上，因此 子层点 p -> 父层 = position + (p - a)。
+        // 让路径按视图坐标 p 绘制后 1:1 落在视图上，需满足 position = a。
+        // v0.11.8 曾把 bounds.origin 归零却仍把 position 设成 big.origin，
+        // 导致 a = (0,0) 而 position = big.origin，整张覆盖层被平移 (-306, -57)pt：
+        // 九宫格横线由 y=368/558 移到 311/501，竖线整体移出屏幕左侧，仅剩 122pt 短横线。
+        // v0.11.9：bounds = big（含负原点）+ anchorPoint=.zero => a = big.origin，
+        // position = big.origin，三者配对；可见矩形完整覆盖 big，旋转时不裁黑边。
         func align(_ l: CAShapeLayer) {
             l.anchorPoint = .zero
             l.position = CGPoint(x: big.minX, y: big.minY)
-            l.bounds = CGRect(origin: .zero, size: big.size)
+            l.bounds = big
         }
 
         CATransaction.begin()
