@@ -1294,7 +1294,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                         self.statusText = "未识别到主体，本次未虚化"
                     } else if outcome.path == "none" {
                         // path=none 有两种含义，必须区分，否则只开美颜时会误报「景深为关」
-                        self.statusText = blur == .off
+                        self.statusText = self.portraitBlur == .off
                             ? "已保存（仅美颜，未虚化）"
                             : "已保存（未虚化：未取到可用的分割结果）"
                     } else if outcome.path.hasSuffix("-auto") {
