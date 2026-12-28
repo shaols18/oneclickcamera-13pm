@@ -286,8 +286,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         }
         session.addOutput(photoOutput)
 
+        syncPortraitDelivery()
         photoOutput.isAppleProRAWEnabled = photoOutput.isAppleProRAWSupported
-        photoOutput.isDepthDataDeliveryEnabled = photoOutput.isDepthDataDeliverySupported
         photoOutput.maxPhotoQualityPrioritization = .quality
 
         session.commitConfiguration()
@@ -313,6 +313,15 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
     // MARK: 镜头切换（只用实体镜头）
 
+    /// 换镜头或会话重建后同步深度与人像效果 matte 的交付能力。
+    /// 两者都只在支持该格式的实体镜头上启用，避免静默丢失深度图。
+    private func syncPortraitDelivery() {
+        let depthOK = photoOutput.isDepthDataDeliverySupported
+        photoOutput.isDepthDataDeliveryEnabled = depthOK
+        photoOutput.isPortraitEffectsMatteDeliveryEnabled =
+            depthOK && photoOutput.isPortraitEffectsMatteDeliverySupported
+    }
+
     func switchLens(_ key: LensKey, targetZoom: CGFloat = 1.0) -> Bool {
         guard let device = AVCaptureDevice.default(key.avDeviceType, for: .video, position: .back) else {
             statusText = "\(key.label) 不可用"
@@ -335,6 +344,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             videoInput = input
             activeLens = key
             setZoomInternal(targetZoom, device: device)
+            syncPortraitDelivery()  // 新镜头的深度/matte 支持可能不同
             configureRotation()  // 换镜头后连接重建，需重设固定连接角
             return true
         } catch {
@@ -531,6 +541,11 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     // MARK: 能力读取
 
     var supportsDepthData: Bool { photoOutput.isDepthDataDeliverySupported }
+    var supportsPortraitMatte: Bool {
+        photoOutput.isDepthDataDeliveryEnabled &&
+        photoOutput.isPortraitEffectsMatteDeliveryEnabled &&
+        photoOutput.isPortraitEffectsMatteDeliverySupported
+    }
 
     func capabilities() -> DeviceCapabilities? {
         guard let device = videoInput?.device else { return nil }
@@ -952,6 +967,11 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         settings.photoQualityPrioritization = preset.usesSpeedQuality ? .speed : .quality
         if isPortrait && photoOutput.isDepthDataDeliveryEnabled {
             settings.isDepthDataDeliveryEnabled = true
+            // 系统人像效果 matte（神经网络前景分割）须与深度图同时请求
+            if photoOutput.isPortraitEffectsMatteDeliveryEnabled,
+               photoOutput.isPortraitEffectsMatteDeliverySupported {
+                settings.isPortraitEffectsMatteDeliveryEnabled = true
+            }
         }
 
         var notes = lastWarnings
@@ -1143,7 +1163,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             let rawImage = pending.images.last ?? image
             let finalData = resolved.data
 
-            // 人像场景：用同帧深度图做可调景深虚化与轻度美颜，单帧处理
+            // 人像场景：系统人像分割 matte 优先、深度图回退，单帧渲染可调虚化与轻度美颜
             if pending.record.presetID == "portrait_bokeh_beauty", let depth = photo.depthData {
                 self.isPortraitRendering = true
                 self.statusText = "人像虚化与美颜处理中…"
@@ -1151,18 +1171,20 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 let beauty = self.beautyStrength
                 let aspect = self.aspectRatio
                 let isLandscape = self.isLandscape
+                let matte = photo.portraitEffectsMatte
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let focus = PortraitRenderer.estimateFocusDistance(depth)
+                    let focus = PortraitRenderer.estimateFocusDistance(depth, source: rawImage)
                     let rendered = PortraitRenderer.render(source: rawImage, depthData: depth,
-                                                           focusDistance: focus, blur: blur,
-                                                           beautyStrength: beauty)
+                                                           portraitMatte: matte, focusDistance: focus,
+                                                           blur: blur, beautyStrength: beauty)
                     let cropped = CameraService.cropImage(rendered, aspect: aspect,
                                                           isLandscape: isLandscape)
                     let out = cropped.jpegData(compressionQuality: 0.96) ?? data
                     DispatchQueue.main.async {
                         Task { @MainActor in
                             self.finishPortraitSave(data: out, rawImage: rawImage, depth: depth,
-                                                    focus: focus, record: pending.record, isProxy: isProxy)
+                                                    matte: matte, focus: focus,
+                                                    record: pending.record, isProxy: isProxy)
                         }
                     }
                 }
@@ -1202,9 +1224,12 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     }
 
     private func finishPortraitSave(data: Data, rawImage: UIImage, depth: AVDepthData,
-                                    focus: Float, record: CaptureRecord, isProxy: Bool) {
+                                    matte: AVPortraitEffectsMatte?, focus: Float,
+                                    record: CaptureRecord, isProxy: Bool) {
         isPortraitRendering = false
-        lastPortraitSource = PortraitSource(image: rawImage, depthData: depth, focusDistance: focus)
+        lastPortraitSource = PortraitSource(image: rawImage, depthData: depth,
+                                            portraitMatte: matte, focusDistance: focus,
+                                            focusPoint: PortraitRenderer.preferredFocusPoint(in: rawImage))
         saveToPhotos(data: data) { [weak self] success in
             Task { @MainActor in
                 guard let self = self else { return }
@@ -1240,8 +1265,10 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         let isLandscape = self.isLandscape
         DispatchQueue.global(qos: .userInitiated).async {
             let rendered = PortraitRenderer.render(source: src.image, depthData: src.depthData,
-                                                   focusDistance: src.focusDistance, blur: blur,
-                                                   beautyStrength: beauty)
+                                                   portraitMatte: src.portraitMatte,
+                                                   focusDistance: src.focusDistance,
+                                                   focusPoint: src.focusPoint,
+                                                   blur: blur, beautyStrength: beauty)
             let cropped = CameraService.cropImage(rendered, aspect: aspect,
                                                   isLandscape: isLandscape)
             let out = cropped.jpegData(compressionQuality: 0.96)

@@ -1336,6 +1336,7 @@ struct ContentView: View {
                     }
                     paramRow("画幅", camera.aspectRatio.rawValue)
                     paramRow("深度图采集", camera.supportsDepthData ? "支持" : "不支持")
+                    paramRow("人像分割 matte", camera.supportsPortraitMatte ? "支持" : "不支持")
                 }
 
                 if selectedID == "portrait_bokeh_beauty" || camera.lastPortraitSource != nil {
@@ -1356,7 +1357,9 @@ struct ContentView: View {
                                 camera.reRenderAndSavePortrait()
                             }
                             .disabled(camera.isPortraitRendering)
-                            Text("虚化与美颜只在 App 内模拟，无法复刻系统人像光效；重新调节仅本次打开内有效。")
+                            Text(camera.lastPortraitSource?.portraitMatte != nil
+                                 ? "本次已用系统人像分割 matte 虚化；取景器不预览景深，不支持系统人像光效。"
+                                 : "本次使用深度图虚化（未取得人像分割 matte）；取景器不预览景深，不支持系统人像光效。")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         } else {
