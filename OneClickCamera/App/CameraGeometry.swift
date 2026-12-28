@@ -48,6 +48,10 @@ struct CameraGeometry {
     ///
     /// 428×926 竖屏：4:3→428×570.7、16:9→428×760.9、1:1→428×428（均满宽）；
     /// 926×428 横屏：4:3→570.7×428、16:9→760.9×428、1:1→428×428（均满高）。
+    /// v0.11.14：竖直方向不再居中，而是按 iPhone 原生相机把取景框中心上移
+    /// 9.5% 的竖直余量，使压黑呈「顶 40.5% / 底 59.5%」的不对称分配。
+    /// 三张原生截图（1023×2215，对应 430×932pt）实测：
+    /// 16:9 顶 67.3pt / 底 99.7pt，4:3 顶 146.0pt / 底 211.6pt，1:1 顶 202.0pt / 底 299.6pt。
     var cropRect: CGRect {
         let w = max(viewSize.width, 1)
         let h = max(viewSize.height, 1)
@@ -61,7 +65,14 @@ struct CameraGeometry {
             bw = w
             bh = w / t
         }
-        return CGRect(x: (w - bw) / 2, y: (h - bh) / 2, width: bw, height: bh)
+        let offsetY = -0.095 * max(h - bh, 0)
+        return CGRect(x: (w - bw) / 2, y: (h - bh) / 2 + offsetY, width: bw, height: bh)
+    }
+
+    /// 取景框中心相对屏幕中心的竖直偏移（负值 = 向设备顶部上移）。
+    /// 仅供覆盖层定位；预览、九宫格、对焦 hitArea、成片裁切均由 cropRect 派生。
+    var frameOffsetY: CGFloat {
+        -0.095 * max(viewSize.height - cropRect.height, 0)
     }
 
     /// 完整传感器预览：由成片反推，始终等于传感器比例（videoGravity=.resizeAspectFill 不裁不拉伸）。

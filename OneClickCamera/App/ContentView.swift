@@ -13,6 +13,7 @@ import CoreMotion
 final class PreviewClippingView: UIView {
     let spinView: CameraPreviewContainer
     private let overlay = FrameOverlayView()
+    private var frameOffsetY: CGFloat = 0
     var onWindowAttach: (() -> Void)?
     var showsGrid: Bool = true {
         didSet { overlay.showsGrid = showsGrid }
@@ -33,17 +34,19 @@ final class PreviewClippingView: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         let s = bounds.size
-        spinView.center = CGPoint(x: s.width / 2, y: s.height / 2)
+        // v0.11.14：预览容器与覆盖层同向上移 frameOffsetY，
+        // 保证九宫格、压黑边界与实际预览裁切 1:1 对齐。
+        spinView.center = CGPoint(x: s.width / 2, y: s.height / 2 + frameOffsetY)
         spinView.setScreenSize(s)
-        // 覆盖层带旋转 transform：不能用 frame = bounds（UIKit 会把 frame 当作
-        // 旋转后的包围盒反算 bounds），改设未变换的 bounds + center。
         overlay.bounds = bounds
         overlay.center = CGPoint(x: s.width / 2, y: s.height / 2)
     }
 
-    func updateGeometry(preview: CGSize, crop: CGSize) {
+    func updateGeometry(preview: CGSize, crop: CGSize, offsetY: CGFloat) {
+        frameOffsetY = offsetY
+        spinView.center = CGPoint(x: bounds.width / 2, y: bounds.height / 2 + offsetY)
         spinView.update(size: preview, crop: crop)
-        overlay.setBaseSizes(preview: preview, crop: crop)
+        overlay.setBaseSizes(preview: preview, crop: crop, offsetY: offsetY)
     }
 
     /// 由 RotationBridge 每帧直调。
@@ -52,17 +55,14 @@ final class PreviewClippingView: UIView {
     /// 预览连接角恒定 90°，系统已把竖屏窗口按机身姿态合成到物理屏幕，
     /// 因此「世界相对重力正立」由连接角单独保证，spinView **绝不旋转**；
     /// 再给 spinView 施加 -phi 会造成二次旋转，横持时景物相对用户歪 90°。
-    /// overlay 同样永不旋转：帧缓冲内竖屏居中的 crop，在用户横持视角里
-    /// 自动成为横屏居中的 4:3 / 1:1 / 16:9 画幅，九宫格正好是 1/3、2/3。
-    /// 转场中只按偏离整档角度淡出/淡入覆盖层。
+    /// overlay 同样永不旋转：帧缓冲内竖屏的 crop，在用户横持视角里
+    /// 自动成为横屏的 4:3 / 1:1 / 16:9 画幅，九宫格正好是 1/3、2/3。
+    /// v0.11.14：压黑与九宫格固定锁住，旋转过程中不再淡出/淡入。
     func applyRotation(angle: CGFloat) {
         if spinView.transform != .identity {
             spinView.transform = .identity
         }
-        let a = Double(abs(angle))
-        let quarter = (a / (.pi / 2)).rounded()
-        let dist = abs(a - quarter * (.pi / 2))
-        overlay.alpha = CGFloat(min(1.0, max(0.0, 1.0 - dist / 0.30)))
+        overlay.alpha = 1
     }
 
     override func didMoveToWindow() {
@@ -71,15 +71,16 @@ final class PreviewClippingView: UIView {
     }
 }
 
-/// 压暗与九宫格覆盖层：自身永不旋转（只按偏离整档角度淡出/淡入）。
-/// 竖屏帧缓冲里的居中 crop，在用户横持视角里自然转成横屏居中 crop，
-/// 压暗由上下变左右、九宫格仍是画幅 1/3、2/3，与 iPhone 原生相机一致。
+/// 压暗与九宫格覆盖层：自身永不旋转，也不随转场淡出（固定锁住）。
+/// 画幅按 iPhone 原生比例上移（顶 40.5% / 底 59.5% 分配压黑），
+/// 九宫格仍是画幅 1/3、2/3，与 iPhone 原生相机一致。
 private final class FrameOverlayView: UIView {
     private let barLayer = CAShapeLayer()
     private let dimLayer = CAShapeLayer()
     private let gridLayer = CAShapeLayer()
     private var basePreview: CGSize = .zero
     private var baseCrop: CGSize = .zero
+    private var baseOffsetY: CGFloat = 0
 
     var showsGrid: Bool = true {
         didSet {
@@ -106,10 +107,11 @@ private final class FrameOverlayView: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func setBaseSizes(preview: CGSize, crop: CGSize) {
-        guard basePreview != preview || baseCrop != crop else { return }
+    func setBaseSizes(preview: CGSize, crop: CGSize, offsetY: CGFloat) {
+        guard basePreview != preview || baseCrop != crop || baseOffsetY != offsetY else { return }
         basePreview = preview
         baseCrop = crop
+        baseOffsetY = offsetY
         redraw()
     }
 
@@ -127,11 +129,12 @@ private final class FrameOverlayView: UIView {
         let s = basePreview
         let c = (baseCrop.width > 1 && baseCrop.height > 1) ? baseCrop : basePreview
 
-        let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        // big 取屏幕对角线正方形（v0.11.8 引入，便于转场中黑边仍盖满全屏）；
-        // 覆盖层本身不旋转，等比例居中 crop 即可在竖/横两种视角下正确压暗。
+        let screenCenter = CGPoint(x: bounds.midX, y: bounds.midY)
+        // v0.11.14：预览与成片整体上移 baseOffsetY，压黑随之呈顶 40.5% / 底 59.5%；
+        // big 仍以屏幕中心为中心，保证任意角度覆盖全屏。
+        let center = CGPoint(x: screenCenter.x, y: screenCenter.y + baseOffsetY)
         let side = hypot(bounds.width, bounds.height) + 20
-        let big = CGRect(x: center.x - side / 2, y: center.y - side / 2,
+        let big = CGRect(x: screenCenter.x - side / 2, y: screenCenter.y - side / 2,
                          width: side, height: side)
         let f = CGRect(x: center.x - s.width / 2, y: center.y - s.height / 2,
                        width: s.width, height: s.height)
@@ -269,7 +272,8 @@ struct PreviewView: UIViewRepresentable {
         v.onWindowAttach = onWindowAttach
         v.showsGrid = showsGrid
         v.updateGeometry(preview: geometry.previewFillRect.size,
-                         crop: geometry.cropRect.size)
+                         crop: geometry.cropRect.size,
+                         offsetY: geometry.frameOffsetY)
         RotationBridge.shared.clippingView = v
         RotationBridge.shared.previewContainer = v.spinView
         return v
@@ -279,7 +283,8 @@ struct PreviewView: UIViewRepresentable {
         uiView.onWindowAttach = onWindowAttach
         uiView.showsGrid = showsGrid
         uiView.updateGeometry(preview: geometry.previewFillRect.size,
-                              crop: geometry.cropRect.size)
+                              crop: geometry.cropRect.size,
+                              offsetY: geometry.frameOffsetY)
         RotationBridge.shared.clippingView = uiView
         RotationBridge.shared.previewContainer = uiView.spinView
     }
