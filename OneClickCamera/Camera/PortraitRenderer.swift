@@ -39,7 +39,7 @@ enum PortraitRenderer {
 
     /// UIImage.Orientation 与 CGImagePropertyOrientation 语义同名但原始数值不同，
     /// 按 Apple 官方兼容性映射转换（不能直接用 rawValue 或构造器）。
-    private static func cgOrientation(from ui: UIImage.Orientation) -> CGImagePropertyOrientation {
+    private static func cgPropertyOrientation(from ui: UIImage.Orientation) -> CGImagePropertyOrientation {
         switch ui {
         case .up: return .up
         case .upMirrored: return .upMirrored
