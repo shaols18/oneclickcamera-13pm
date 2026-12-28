@@ -92,13 +92,20 @@ struct CameraGeometry {
     /// previewLayer 应占据的 frame，与 previewFillRect 一致。
     var previewLayerRect: CGRect { previewFillRect }
 
-    /// 从已按 EXIF 转正的 UIImage（比例 = sensorAspect）按同一比例裁出成片区域
+    /// 从已按 EXIF 转正的 UIImage（比例 = sensorAspect）按同一比例裁出成片区域。
+    ///
+    /// v0.11.16：竖直方向的余量必须与预览取景框同构地分配（顶 40.5% / 底 59.5%），
+    /// 即同样叠加 `-0.095 × 余量` 的上移量。此前这里固定居中裁切，
+    /// 而预览框是上移的，于是 1:1 等有竖直余量的画幅会出现
+    /// 「取景框里的构图」与「成片里的构图」上下错位——看到的不等于拍到的。
     func cropRect(inImageSize size: CGSize) -> CGRect {
         let f = sensorFraction
         let cw = size.width * f.x
         let ch = size.height * f.y
+        let slackY = max(size.height - ch, 0)
+        let offsetY = -0.095 * slackY
         return CGRect(x: (size.width - cw) / 2,
-                      y: (size.height - ch) / 2,
+                      y: (size.height - ch) / 2 + offsetY,
                       width: cw, height: ch)
     }
 }

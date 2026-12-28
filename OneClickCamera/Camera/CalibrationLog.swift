@@ -6,8 +6,10 @@ final class CalibrationLog {
     static let shared = CalibrationLog()
 
     private let fileName = "calibration_13pm.csv"
-    /// zoom_factor 追加在末列，兼容上一版已生成的 16 列 CSV。
-    private let header = "timestamp,preset_id,preset_name,device_model,ios_version,lens,actual_iso,actual_shutter_s,actual_wb_kelvin,ev_bias,user_ev_delta,quality,proraw,fallback_reason,user_rating,deleted,zoom_factor\n"
+    /// 逐列只追加在末尾，兼容已生成的旧 CSV（读端按列号取值，多出的列忽略即可）。
+    /// v0.11.16 新增 render_path / focus_m / tap_x / tap_y 四列，用于复盘
+    /// 「人像出片到底走了 matte 还是深度图、焦点落在几米、点在了画面哪里」。
+    private let header = "timestamp,preset_id,preset_name,device_model,ios_version,lens,actual_iso,actual_shutter_s,actual_wb_kelvin,ev_bias,user_ev_delta,quality,proraw,fallback_reason,user_rating,deleted,zoom_factor,render_path,focus_m,tap_x,tap_y\n"
 
     private var fileURL: URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -17,6 +19,8 @@ final class CalibrationLog {
     func append(_ r: CaptureRecord) {
         if !FileManager.default.fileExists(atPath: fileURL.path) {
             try? header.write(to: fileURL, atomically: true, encoding: .utf8)
+        } else {
+            migrateIfNeeded()
         }
         let line = [
             r.timestamp, r.presetID, r.presetName, r.deviceModel, r.iosVersion, r.lens,
@@ -29,7 +33,11 @@ final class CalibrationLog {
             r.proRAW ? "1" : "0",
             r.fallbackReason,
             "", "",
-            String(format: "%.2f", r.zoomFactor)
+            String(format: "%.2f", r.zoomFactor),
+            r.renderPath,
+            String(format: "%.2f", r.renderFocusMeters),
+            String(format: "%.3f", r.tapNormX),
+            String(format: "%.3f", r.tapNormY)
         ].map(Self.escape).joined(separator: ",") + "\n"
         guard let data = line.data(using: .utf8) else { return }
         if let handle = try? FileHandle(forWritingTo: fileURL) {
@@ -37,6 +45,28 @@ final class CalibrationLog {
             handle.seekToEndOfFile()
             handle.write(data)
         }
+    }
+
+    /// 旧版 CSV（17 列及更早）升级到当前列数：给每行尾部补齐默认值，并换上新的表头。
+    /// 只在首次 append 时检查一次，避免每拍都读全文件。
+    private var didMigrate = false
+    private func migrateIfNeeded() {
+        guard !didMigrate else { return }
+        didMigrate = true
+        guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else { return }
+        let lines = content.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard let firstLine = lines.first, !firstLine.isEmpty else { return }
+        if firstLine.contains("render_path") { return }
+        let headerLine = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expected = headerLine.split(separator: ",").count
+        var out: [String] = [headerLine]
+        for (i, line) in lines.enumerated() where i > 0 {
+            if line.isEmpty { continue }
+            var cols = parseCSVLine(line)
+            while cols.count < expected { cols.append("-") }
+            out.append(cols.map(Self.escape).joined(separator: ","))
+        }
+        try? (out.joined(separator: "\n") + "\n").write(to: fileURL, atomically: true, encoding: .utf8)
     }
 
     /// 给最后一条记录补评分或删片标记（1~5 星；deleted=true 表示废片）

@@ -23,6 +23,12 @@ struct CaptureRecord: Codable {
     var userRating: Int?
     var deleted: Bool?
     let zoomFactor: Float
+    // v0.11.16 一次性诊断字段：人像出片实际走的路径与点按位置。
+    // 只写本地 Documents/calibration_13pm.csv，不联网。
+    var renderPath: String = "-"        // matte / depth / none / -
+    var renderFocusMeters: Float = 0    // 本次实际使用的焦点距离（米）
+    var tapNormX: Float = -1            // 点按位置（显示归一化，左上原点）；-1 = 未点按
+    var tapNormY: Float = -1
 }
 
 // MARK: - 画幅
@@ -117,6 +123,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     @Published private(set) var isPortraitRendering = false
 
     private var hasManualFocusPoint = false
+    /// v0.11.16：用户最近一次点按的对焦位置（显示归一化坐标，左上原点）。
+    /// 人像虚化据此定焦——「我点的地方清晰」必须来自这个点，而不是画面正中或人脸框。
+    private var tappedFocusPoint: CGPoint?
     private var lastEVDelta: Double = 0
     private var volumeObservation: NSKeyValueObservation?
     private var lastVolume: Float = 0
@@ -455,6 +464,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             statusText = "对焦失败：\(error.localizedDescription)"
         }
         hasManualFocusPoint = true
+        if let indicatorAt = indicatorAt {
+            tappedFocusPoint = indicatorAt
+        }
         focusLockState = .focused
         showFocusIndicator(indicatorAt ?? p)
         if let preset = activePreset {
@@ -472,6 +484,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = p }
                 if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = p }
                 hasManualFocusPoint = true
+                if let indicatorAt = indicatorAt { tappedFocusPoint = indicatorAt }
             }
             if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
             if device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
@@ -502,6 +515,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             device.unlockForConfiguration()
         } catch {}
         hasManualFocusPoint = false
+        tappedFocusPoint = nil
         focusLockState = .auto
         focusIndicator = nil
         if let p = activePreset { setLiveEV(evDelta, preset: p) }
@@ -579,6 +593,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             // 切换场景时恢复该镜头原生 1x 焦段；手动变焦则不覆盖
             displayZoom = wantedLens == .ultrawide ? 0.5 : (wantedLens == .telephoto ? 3.0 : 1.0)
             hasManualFocusPoint = false
+            tappedFocusPoint = nil
             focusLockState = .auto
         }
         if activeLens != wantedLens {
@@ -1172,18 +1187,25 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 let aspect = self.aspectRatio
                 let isLandscape = self.isLandscape
                 let matte = photo.portraitEffectsMatte
+                // v0.11.16：把用户点按的位置带进成片渲染（此前完全没传，
+                // 所以「我点的地方清晰」在出片上不可能成立）。
+                let tapPoint = self.tappedFocusPoint
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let focus = PortraitRenderer.estimateFocusDistance(depth, source: rawImage)
-                    let rendered = PortraitRenderer.render(source: rawImage, depthData: depth,
-                                                           portraitMatte: matte, focusDistance: focus,
-                                                           blur: blur, beautyStrength: beauty)
-                    let cropped = CameraService.cropImage(rendered, aspect: aspect,
+                    let focus = PortraitRenderer.estimateFocusDistance(depth, source: rawImage,
+                                                                       focusPoint: tapPoint)
+                    let outcome = PortraitRenderer.renderDetailed(source: rawImage, depthData: depth,
+                                                                  portraitMatte: matte,
+                                                                  focusDistance: focus,
+                                                                  focusPoint: tapPoint,
+                                                                  blur: blur, beautyStrength: beauty)
+                    let cropped = CameraService.cropImage(outcome.image, aspect: aspect,
                                                           isLandscape: isLandscape)
                     let out = cropped.jpegData(compressionQuality: 0.96) ?? data
                     DispatchQueue.main.async {
                         Task { @MainActor in
                             self.finishPortraitSave(data: out, rawImage: rawImage, depth: depth,
-                                                    matte: matte, focus: focus,
+                                                    matte: matte,
+                                                    outcome: outcome,
                                                     record: pending.record, isProxy: isProxy)
                         }
                     }
@@ -1224,12 +1246,16 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     }
 
     private func finishPortraitSave(data: Data, rawImage: UIImage, depth: AVDepthData,
-                                    matte: AVPortraitEffectsMatte?, focus: Float,
+                                    matte: AVPortraitEffectsMatte?,
+                                    outcome: PortraitRenderOutcome,
                                     record: CaptureRecord, isProxy: Bool) {
         isPortraitRendering = false
         lastPortraitSource = PortraitSource(image: rawImage, depthData: depth,
-                                            portraitMatte: matte, focusDistance: focus,
-                                            focusPoint: PortraitRenderer.preferredFocusPoint(in: rawImage))
+                                            portraitMatte: matte,
+                                            focusDistance: outcome.focusDistance,
+                                            focusPoint: tappedFocusPoint ?? PortraitRenderer.preferredFocusPoint(in: rawImage))
+        // v0.11.16：把本次实际渲染路径与点按位置写进标定 CSV，供事后复盘
+        let tap = tappedFocusPoint
         saveToPhotos(data: data) { [weak self] success in
             Task { @MainActor in
                 guard let self = self else { return }
@@ -1237,6 +1263,10 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                     self.statusText = "已保存人像（右上角可再调景深）"
                     var rec = record
                     rec.proRAW = isProxy
+                    rec.renderPath = outcome.path
+                    rec.renderFocusMeters = outcome.focusDistance
+                    rec.tapNormX = Float(tap?.x ?? -1)
+                    rec.tapNormY = Float(tap?.y ?? -1)
                     self.lastCapturedRecord = rec
                     self.lastCapturedImage = UIImage(data: data)
                 } else {
