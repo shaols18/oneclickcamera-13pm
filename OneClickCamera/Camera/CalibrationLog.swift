@@ -7,9 +7,9 @@ final class CalibrationLog {
 
     private let fileName = "calibration_13pm.csv"
     /// 逐列只追加在末尾，兼容已生成的旧 CSV（读端按列号取值，多出的列忽略即可）。
-    /// v0.11.16 新增 render_path / focus_m / tap_x / tap_y 四列，用于复盘
-    /// 「人像出片到底走了 matte 还是深度图、焦点落在几米、点在了画面哪里」。
-    private let header = "timestamp,preset_id,preset_name,device_model,ios_version,lens,actual_iso,actual_shutter_s,actual_wb_kelvin,ev_bias,user_ev_delta,quality,proraw,fallback_reason,user_rating,deleted,zoom_factor,render_path,focus_m,tap_x,tap_y\n"
+    /// v0.11.16 新增 render_path / focus_m / tap_x / tap_y；
+    /// v0.11.17 新增 subject_count / tapped_subject（分主体识别了几个人/物、点按是否命中）。
+    private let header = "timestamp,preset_id,preset_name,device_model,ios_version,lens,actual_iso,actual_shutter_s,actual_wb_kelvin,ev_bias,user_ev_delta,quality,proraw,fallback_reason,user_rating,deleted,zoom_factor,render_path,focus_m,tap_x,tap_y,subject_count,tapped_subject\n"
 
     private var fileURL: URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -37,7 +37,9 @@ final class CalibrationLog {
             r.renderPath,
             String(format: "%.2f", r.renderFocusMeters),
             String(format: "%.3f", r.tapNormX),
-            String(format: "%.3f", r.tapNormY)
+            String(format: "%.3f", r.tapNormY),
+            String(r.subjectCount),
+            r.tappedSubject ? "1" : "0"
         ].map(Self.escape).joined(separator: ",") + "\n"
         guard let data = line.data(using: .utf8) else { return }
         if let handle = try? FileHandle(forWritingTo: fileURL) {
@@ -56,9 +58,12 @@ final class CalibrationLog {
         guard let content = try? String(contentsOf: fileURL, encoding: .utf8) else { return }
         let lines = content.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         guard let firstLine = lines.first, !firstLine.isEmpty else { return }
-        if firstLine.contains("render_path") { return }
         let headerLine = header.trimmingCharacters(in: .whitespacesAndNewlines)
         let expected = headerLine.split(separator: ",").count
+        // v0.11.17：不能再用「包含 render_path」判断是否已迁移——0.11.16 的 CSV
+        // 已经有这一列，但列数只有 21，而新行要写 23 列。必须按列数比对，
+        // 否则新数据会写到旧表头之外，整张表错位。
+        guard parseCSVLine(firstLine).count < expected else { return }
         var out: [String] = [headerLine]
         for (i, line) in lines.enumerated() where i > 0 {
             if line.isEmpty { continue }

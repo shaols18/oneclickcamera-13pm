@@ -25,10 +25,14 @@ struct CaptureRecord: Codable {
     let zoomFactor: Float
     // v0.11.16 一次性诊断字段：人像出片实际走的路径与点按位置。
     // 只写本地 Documents/calibration_13pm.csv，不联网。
-    var renderPath: String = "-"        // matte / depth / none / -
+    var renderPath: String = "-"        // person/object/person-all/... / matte / depth / none / -
     var renderFocusMeters: Float = 0    // 本次实际使用的焦点距离（米）
     var tapNormX: Float = -1            // 点按位置（显示归一化，左上原点）；-1 = 未点按
     var tapNormY: Float = -1
+    /// v0.11.17：画面里识别到几个主体；0 = 未识别/不适用
+    var subjectCount: Int = 0
+    /// v0.11.17：点按是否命中主体；false = 点在背景，本次未虚化
+    var tappedSubject: Bool = true
 }
 
 // MARK: - 画幅
@@ -443,8 +447,12 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     // MARK: 点按对焦 / 长按锁定 AE-AF
 
     /// devicePoint 由 AVCaptureVideoPreviewLayer.captureDevicePointConverted(fromLayerPoint:) 转换得到；
-    /// indicatorAt 为预览层归一化坐标 (0..1)，用于画黄色对焦框。
-    func focus(at devicePoint: CGPoint, indicatorAt: CGPoint? = nil, evDelta: Double) {
+    /// indicatorAt 为整屏归一化坐标 (0..1)，只用于画黄色对焦框；
+    /// subjectAt 为**取景框**归一化坐标 (0..1)，与成片像素一一对应，交给分割器判定主角。
+    /// v0.11.17：这两个坐标以前共用一个值，导致分割器把整屏坐标当取景框坐标用而错位
+    /// （取景框中心在屏幕上算出 0.464 而非 0.5），必须分开。
+    func focus(at devicePoint: CGPoint, indicatorAt: CGPoint? = nil,
+               subjectAt: CGPoint? = nil, evDelta: Double) {
         guard let device = videoInput?.device else { return }
         let p = CGPoint(x: min(max(devicePoint.x, 0.0), 1.0), y: min(max(devicePoint.y, 0.0), 1.0))
         do {
@@ -464,8 +472,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             statusText = "对焦失败：\(error.localizedDescription)"
         }
         hasManualFocusPoint = true
-        if let indicatorAt = indicatorAt {
-            tappedFocusPoint = indicatorAt
+        if let subject = subjectAt ?? indicatorAt {
+            tappedFocusPoint = subject
         }
         focusLockState = .focused
         showFocusIndicator(indicatorAt ?? p)
@@ -475,7 +483,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     }
 
     /// 长按锁定曝光与对焦；松手后保持，直到点按屏幕或切换场景。
-    func lockExposureAndFocus(at devicePoint: CGPoint?, indicatorAt: CGPoint? = nil) {
+    func lockExposureAndFocus(at devicePoint: CGPoint?, indicatorAt: CGPoint? = nil,
+                              subjectAt: CGPoint? = nil) {
         guard let device = videoInput?.device else { return }
         do {
             try device.lockForConfiguration()
@@ -484,7 +493,6 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 if device.isFocusPointOfInterestSupported { device.focusPointOfInterest = p }
                 if device.isExposurePointOfInterestSupported { device.exposurePointOfInterest = p }
                 hasManualFocusPoint = true
-                if let indicatorAt = indicatorAt { tappedFocusPoint = indicatorAt }
             }
             if device.isFocusModeSupported(.locked) { device.focusMode = .locked }
             if device.isExposureModeSupported(.locked) { device.exposureMode = .locked }
@@ -492,6 +500,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             device.unlockForConfiguration()
         } catch {
             statusText = "锁定曝光失败：\(error.localizedDescription)"
+        }
+        if let subject = subjectAt ?? indicatorAt {
+            tappedFocusPoint = subject
         }
         focusLockState = .locked
         if indicatorAt != nil || devicePoint != nil {
@@ -1178,21 +1189,30 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             let rawImage = pending.images.last ?? image
             let finalData = resolved.data
 
-            // 人像场景：系统人像分割 matte 优先、深度图回退，单帧渲染可调虚化与轻度美颜
-            if pending.record.presetID == "portrait_bokeh_beauty", let depth = photo.depthData {
+            // 人像场景：v0.11.17 起不再用深度图当门槛。
+            // 旧写死 `let depth = photo.depthData` 作为 if 条件，而 1x 单颗广角拿不到
+            // depthData（Apple 要求深度必须用 dual/triple 虚拟设备），于是整条人像分支
+            // 从不执行——这才是「换了分割引擎还是完全不虚化」的真正原因。
+            // 现在只要景深档位不是「关」，或美颜强度大于 0，就走渲染。
+            if pending.record.presetID == "portrait_bokeh_beauty",
+               self.portraitBlur != .off || self.beautyStrength > 0.01 {
                 self.isPortraitRendering = true
                 self.statusText = "人像虚化与美颜处理中…"
                 let blur = self.portraitBlur
                 let beauty = self.beautyStrength
                 let aspect = self.aspectRatio
                 let isLandscape = self.isLandscape
+                let depth = photo.depthData
                 let matte = photo.portraitEffectsMatte
                 // v0.11.16：把用户点按的位置带进成片渲染（此前完全没传，
                 // 所以「我点的地方清晰」在出片上不可能成立）。
                 let tapPoint = self.tappedFocusPoint
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let focus = PortraitRenderer.estimateFocusDistance(depth, source: rawImage,
-                                                                       focusPoint: tapPoint)
+                    // 有深度图才估距离；没有就记 0，渲染侧会按 1.5m 兜底（仅影响旧回退路径）
+                    let focus = depth.map {
+                        PortraitRenderer.estimateFocusDistance($0, source: rawImage,
+                                                               focusPoint: tapPoint)
+                    } ?? 0
                     let outcome = PortraitRenderer.renderDetailed(source: rawImage, depthData: depth,
                                                                   portraitMatte: matte,
                                                                   focusDistance: focus,
@@ -1245,7 +1265,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         }
     }
 
-    private func finishPortraitSave(data: Data, rawImage: UIImage, depth: AVDepthData,
+    private func finishPortraitSave(data: Data, rawImage: UIImage, depth: AVDepthData?,
                                     matte: AVPortraitEffectsMatte?,
                                     outcome: PortraitRenderOutcome,
                                     record: CaptureRecord, isProxy: Bool) {
@@ -1260,13 +1280,25 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             Task { @MainActor in
                 guard let self = self else { return }
                 if success {
-                    self.statusText = "已保存人像（右上角可再调景深）"
+                    // v0.11.17：按实际渲染结果给反馈，不再一律说「已保存人像」。
+                    // 点在背景上时明确告知未虚化，否则用户会以为功能又坏了。
+                    if outcome.path == "miss" {
+                        self.statusText = "未识别到主体（点在了背景上），本次未虚化"
+                    } else if outcome.path == "none" {
+                        self.statusText = "已保存（未虚化：景深档位为「关」）"
+                    } else if outcome.path.hasPrefix("person") || outcome.path.hasPrefix("object") {
+                        self.statusText = "已保存（主体 \(outcome.path)，右上角可再调景深）"
+                    } else {
+                        self.statusText = "已保存人像（右上角可再调景深）"
+                    }
                     var rec = record
                     rec.proRAW = isProxy
                     rec.renderPath = outcome.path
                     rec.renderFocusMeters = outcome.focusDistance
                     rec.tapNormX = Float(tap?.x ?? -1)
                     rec.tapNormY = Float(tap?.y ?? -1)
+                    rec.subjectCount = outcome.subjectCount
+                    rec.tappedSubject = outcome.tappedSubject
                     self.lastCapturedRecord = rec
                     self.lastCapturedImage = UIImage(data: data)
                 } else {

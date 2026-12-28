@@ -37,10 +37,17 @@ struct PortraitSource {
 /// 一次渲染实际走了哪条路径，写进标定 CSV 以便复盘（v0.11.16 新增）
 struct PortraitRenderOutcome {
     let image: UIImage
-    /// "matte" = 人像分割保人物；"depth" = 按点按深度定焦；"none" = 未虚化
+    /// "person"/"object" = iOS17 分主体，点谁保谁；
+    /// "person-all"/"object-all" = 全体主体保清晰；
+    /// "miss" = 点在主体外，未虚化；"matte" = 系统 matte；
+    /// "depth" = 深度回退；"none" = 未虚化
     let path: String
     /// 本次实际使用的焦点距离（米；深度路径下有效）
     let focusDistance: Float
+    /// 画面里识别到几个主体（iOS17 分主体路径下有值）
+    var subjectCount: Int = 0
+    /// 点按是否命中主体
+    var tappedSubject: Bool = true
 }
 
 enum PortraitRenderer {
@@ -148,11 +155,16 @@ enum PortraitRenderer {
     }
 
     /// v0.11.16：返回成像结果 + 实际渲染路径，供标定 CSV 记录。
+    /// v0.11.17：虚化 mask 改为**语义人物分割优先**。
     ///
-    /// 「matte 与点按协调」规则：
-    /// - 点按落在人物上（matte 前景值 > 0.35）或用户没点过 → 用 matte，保人物清晰、背景虚化；
-    /// - 点按明确落在背景（matte 前景值 ≤ 0.35）→ 说明用户想让背景清晰，
-    ///   此时改用「以点按处深度为中心的深度掩膜」，让背景保住、人物虚化。
+    /// 为什么不再优先 matte / 深度：
+    /// 1x 走 `.builtInWideAngleCamera`（单颗物理广角），Apple 明确要求深度采集必须
+    /// 用 dual/triple 虚拟设备，因此 `photo.depthData` 与 `portraitEffectsMatte`
+    /// 在本机恒为 nil——实测标定日志 render_path 一直是 `-`，虚化从未生效。
+    /// 语义分割只需要 RGB，任何镜头都能用，且回答的是「这是不是人」，
+    /// 比「这个像素离镜头几米」更贴合「我点的人要完整清晰」。
+    ///
+    /// 优先级：语义分割（分人/全体人）→ 系统 matte → 深度 → 不虚化。
     static func renderDetailed(source: UIImage,
                                depthData: AVDepthData?,
                                portraitMatte: AVPortraitEffectsMatte?,
@@ -177,22 +189,27 @@ enum PortraitRenderer {
         let faces = detectFaces(in: baseCI)
         var result = baseCI
         var pathUsed = "none"
+        var subjectCount = 0
+        var tappedSubject = true
 
-        // 1. 背景虚化：matte 优先，点按落背景时改用深度，都没有则不虚化
+        // 1. 背景虚化：语义分割优先，matte / 深度依次回退
         if blur != .off {
             let facePoint = largestFaceCenter(in: faces)
             let chosenPoint = focusPoint ?? facePoint ?? CGPoint(x: 0.5, y: 0.5)
-            let mask: CIImage?
-            // 点按位置在 matte 中的前景值：> 0.35 视为点在人物上
-            let tapForeground: Double? = {
-                guard let matte = portraitMatte, let point = focusPoint else { return nil }
-                return matteForegroundRatio(matte, orientation: cgOrientation, at: point)
-            }()
-            let tapOnBackground = (tapForeground.map { $0 <= 0.35 }) ?? false
+            var mask: CIImage?
 
-            if let matte = portraitMatte, !tapOnBackground,
-               let matteMask = backgroundMask(from: matte, orientation: cgOrientation,
-                                              targetSize: extent.size) {
+            if let seg = SubjectSegmenter.segment(baseCI, tapPoint: focusPoint) {
+                pathUsed = seg.path
+                subjectCount = seg.subjectCount
+                tappedSubject = seg.tappedSubject
+                // 分割输出 255 = 保留（主体），而 CIBlendWithMask 要「白 = 用模糊图」，
+                // 所以必须反转：主体变黑 → 保清晰，背景变白 → 虚化。
+                mask = invertedMask(from: seg.mask,
+                                    orientation: cgOrientation,
+                                    targetSize: extent.size)
+            } else if let matte = portraitMatte,
+                      let matteMask = backgroundMask(from: matte, orientation: cgOrientation,
+                                                     targetSize: extent.size) {
                 mask = matteMask
                 pathUsed = "matte"
             } else if let depth = depthData {
@@ -202,16 +219,11 @@ enum PortraitRenderer {
                                      orientation: source.imageOrientation,
                                      targetSize: extent.size)
                 pathUsed = mask == nil ? "none" : "depth"
-            } else if let matte = portraitMatte,
-                      let matteMask = backgroundMask(from: matte, orientation: cgOrientation,
-                                                     targetSize: extent.size) {
-                // 点在背景但没有深度图可用时，退回 matte（总比不虚化好）
-                mask = matteMask
-                pathUsed = "matte"
-            } else {
-                mask = nil
             }
-            if let mask = mask {
+
+            // 点在主体外（miss）：分割给的是全黑「保留」mask，
+            // 反转后变成全白 → 会把整张图糊掉。这种情况必须直接跳过虚化。
+            if let mask = mask, tappedSubject {
                 let radius = extent.width * blur.radiusFactor
                 let blurred = baseCI.clampedToExtent()
                     .applyingFilter("CIGaussianBlur", parameters: ["inputRadius": radius])
@@ -232,10 +244,14 @@ enum PortraitRenderer {
         }
 
         guard let outCG = ciContext.createCGImage(result, from: extent) else {
-            return PortraitRenderOutcome(image: source, path: "none", focusDistance: focusDistance)
+            return PortraitRenderOutcome(image: source, path: "none",
+                                         focusDistance: effectiveFocus)
         }
         let out = UIImage(cgImage: outCG, scale: source.scale, orientation: .up)
-        return PortraitRenderOutcome(image: out, path: pathUsed, focusDistance: effectiveFocus)
+        return PortraitRenderOutcome(image: out, path: pathUsed,
+                                     focusDistance: effectiveFocus,
+                                     subjectCount: subjectCount,
+                                     tappedSubject: tappedSubject)
     }
 
     /// 读取 matte 在指定显示点（左上原点归一化）附近的前景占比（0 = 纯背景，1 = 纯人物）。
@@ -314,6 +330,51 @@ enum PortraitRenderer {
         guard fgRatio > 0.02 && fgRatio < 0.98 else { return nil }
 
         return fitToExtent(CIImage(cvPixelBuffer: maskBuf), targetSize: targetSize)
+    }
+
+    /// 把分割器输出的前景 mask（255 = 主体）反转成 CIBlendWithMask 需要的「背景 mask」
+    /// （白 = 用模糊图）。**不依赖深度图**。
+    ///
+    /// 关键：分割跑在 `baseCI` 上，而 `baseCI` 已经 `oriented(cgOrientation)` 旋正到
+    /// 显示方向，所以 Vision 回来的 mask 也**已经是显示方向**。这里绝不能再按 EXIF
+    /// 方向旋一次，否则竖拍会整体转 90°、贴到错误的边上。只需反转 + 缩放到成片尺寸。
+    private static func invertedMask(from mask: CVPixelBuffer,
+                                     orientation: CGImagePropertyOrientation,
+                                     targetSize: CGSize) -> CIImage? {
+        // orientation 仅作为调用契约保留（分割输入已旋正，此处不再施加）
+        _ = orientation
+        let w = CVPixelBufferGetWidth(mask)
+        let h = CVPixelBufferGetHeight(mask)
+        guard w > 8, h > 8,
+              CVPixelBufferGetPixelFormatType(mask) == kCVPixelFormatType_OneComponent8 else {
+            return nil
+        }
+        CVPixelBufferLockBaseAddress(mask, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
+        guard let srcBase = CVPixelBufferGetBaseAddress(mask) else { return nil }
+        let srcRB = CVPixelBufferGetBytesPerRow(mask)
+
+        var pixelBuffer: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+        ]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_OneComponent8,
+                                  attrs as CFDictionary, &pixelBuffer) == kCVReturnSuccess,
+              let out = pixelBuffer else { return nil }
+        CVPixelBufferLockBaseAddress(out, [])
+        defer { CVPixelBufferUnlockBaseAddress(out, []) }
+        guard let dstBase = CVPixelBufferGetBaseAddress(out) else { return nil }
+        let dstRB = CVPixelBufferGetBytesPerRow(out)
+
+        for y in 0..<h {
+            let sRow = srcBase.advanced(by: y * srcRB).assumingMemoryBound(to: UInt8.self)
+            let dRow = dstBase.advanced(by: y * dstRB).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<w {
+                dRow[x] = 255 - sRow[x]
+            }
+        }
+        return fitToExtent(CIImage(cvPixelBuffer: out), targetSize: targetSize)
     }
 
     // MARK: 深度图回退掩膜

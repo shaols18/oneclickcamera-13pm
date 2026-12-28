@@ -350,9 +350,12 @@ struct RotatingIconHost<Content: View>: UIViewRepresentable {
 
 final class GestureCoordinator {
     var pinchStart: CGFloat = 1.0
-    var onTap: ((CGPoint, CGPoint) -> Void)?      // (预览归一化坐标, 设备坐标)
+    /// (整屏归一化坐标=画对焦框用, 取景框归一化坐标=分割器定主角用, 设备坐标)
+    /// v0.11.17：前两者必须分开。整屏归一化只适合「画框」，取景框中心在屏幕上
+    /// 实测是 0.464 而不是 0.5；分割器要的是与成片像素严格对应的取景框基准坐标。
+    var onTap: ((CGPoint, CGPoint, CGPoint) -> Void)?
     var onDoubleTap: (() -> Void)?
-    var onLongPress: ((CGPoint, CGPoint) -> Void)?
+    var onLongPress: ((CGPoint, CGPoint, CGPoint) -> Void)?
     var onPinchBegin: (() -> Void)?
     var onPinchChange: ((CGFloat) -> Void)?
     var onPinchEnd: (() -> Void)?
@@ -365,6 +368,10 @@ final class GestureHost: UIView {
     /// 非 4:3 时四周是「白拍」的压暗区，点在那里对焦没有意义，
     /// 原生相机同样只允许在成片区域内点按/长按对焦。
     var hitArea: CGRect?
+    /// 完整传感器画面在视图里的位置（= CameraGeometry.previewFillRect）。
+    /// 分割器跑在**未裁剪**的整幅传感器图上，裁剪发生在渲染之后，
+    /// 所以给分割器的点按坐标必须归一化到这个矩形，而不是成片区。
+    var sensorArea: CGRect?
 
     init(previewLayer: AVCaptureVideoPreviewLayer) {
         self.previewLayer = previewLayer
@@ -388,11 +395,15 @@ final class GestureHost: UIView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    private func points(for gesture: UIGestureRecognizer) -> (CGPoint, CGPoint) {
+    /// 返回三个坐标，各有各的用途，不可混用：
+    /// - screen：整屏归一化 (0..1)，只用来画黄色对焦框；
+    /// - subject：完整传感器画面归一化 (0..1)，分割器据此判定「点的是谁」；
+    /// - device：AVCaptureDevice 的 focalPointOfInterest 坐标。
+    private func points(for gesture: UIGestureRecognizer) -> (CGPoint, CGPoint, CGPoint) {
         let loc = gesture.location(in: self)
         let w = max(bounds.width, 1)
         let h = max(bounds.height, 1)
-        let norm = CGPoint(x: loc.x / w, y: loc.y / h)
+        let screen = CGPoint(x: loc.x / w, y: loc.y / h)
         // captureDevicePointConverted 需要 previewLayer 自身 bounds 坐标；
         // 直接用 CALayer.convert 从全屏手势宿主换算，兼容中心基准坐标系与转场容器变换。
         let layerPoint: CGPoint
@@ -401,8 +412,15 @@ final class GestureHost: UIView {
         } else {
             layerPoint = loc
         }
-        let device = previewLayer?.captureDevicePointConverted(fromLayerPoint: layerPoint) ?? norm
-        return (norm, device)
+        let device = previewLayer?.captureDevicePointConverted(fromLayerPoint: layerPoint) ?? screen
+        // v0.11.17：分割器跑在**未裁剪**的完整传感器图上（裁剪在渲染之后才做），
+        // 所以喂给它的坐标必须归一化到「完整传感器画面」矩形 previewFillRect。
+        // 旧代码用整屏归一化（取景框中心算出 0.464 而非 0.5），
+        // 又误改成取景框基准（忽略四周压暗余量），两者都会让「点中的主体」错位。
+        let sensor = sensorArea ?? hitArea ?? CGRect(origin: .zero, size: bounds.size)
+        let subjectNorm = CGPoint(x: (loc.x - sensor.minX) / max(sensor.width, 1),
+                                  y: (loc.y - sensor.minY) / max(sensor.height, 1))
+        return (screen, subjectNorm, device)
     }
 
     /// 点是否落在成片区内。nil 视为不限。
@@ -413,8 +431,8 @@ final class GestureHost: UIView {
 
     @objc private func handleSingleTap(_ g: UITapGestureRecognizer) {
         guard g.state == .ended, isInsideHitArea(g) else { return }
-        let (norm, device) = points(for: g)
-        coord.onTap?(norm, device)
+        let (screen, crop, device) = points(for: g)
+        coord.onTap?(screen, crop, device)
     }
 
     @objc private func handleDoubleTap(_ g: UITapGestureRecognizer) {
@@ -424,8 +442,8 @@ final class GestureHost: UIView {
 
     @objc private func handleLongPress(_ g: UILongPressGestureRecognizer) {
         guard g.state == .began, isInsideHitArea(g) else { return }
-        let (norm, device) = points(for: g)
-        coord.onLongPress?(norm, device)
+        let (screen, crop, device) = points(for: g)
+        coord.onLongPress?(screen, crop, device)
     }
 
     @objc private func handlePinch(_ g: UIPinchGestureRecognizer) {
@@ -444,9 +462,11 @@ struct GestureHostView: UIViewRepresentable {
     let previewLayer: AVCaptureVideoPreviewLayer
     /// 可点按的成片区（视图坐标）。nil = 整屏可点。
     var hitArea: CGRect?
-    var onTap: ((CGPoint, CGPoint) -> Void)?
+    /// 完整传感器画面矩形（视图坐标），分割器坐标基准。
+    var sensorArea: CGRect?
+    var onTap: ((CGPoint, CGPoint, CGPoint) -> Void)?
     var onDoubleTap: (() -> Void)?
-    var onLongPress: ((CGPoint, CGPoint) -> Void)?
+    var onLongPress: ((CGPoint, CGPoint, CGPoint) -> Void)?
     var onPinchBegin: (() -> Void)?
     var onPinchChange: ((CGFloat) -> Void)?
     var onPinchEnd: (() -> Void)?
@@ -461,6 +481,7 @@ struct GestureHostView: UIViewRepresentable {
 
     private func sync(_ v: GestureHost) {
         v.hitArea = hitArea
+        v.sensorArea = sensorArea
         v.coord.onTap = onTap
         v.coord.onDoubleTap = onDoubleTap
         v.coord.onLongPress = onLongPress
@@ -741,20 +762,25 @@ struct ContentView: View {
                     previewLayer: camera.previewLayer,
                     // 只在成片区内响应点按/长按：非 4:3 时四周压暗区点了也没有对应成片像素
                     hitArea: geom.cropHintRect,
-                    onTap: { norm, device in
+                    // 分割器坐标基准是完整传感器画面，不是成片区（裁剪在渲染之后）
+                    sensorArea: geom.previewFillRect,
+                    onTap: { screen, crop, device in
                         zoomHUD = nil
                         if camera.focusLockState == .locked {
                             camera.unlockExposureAndFocus(evDelta: evDelta)
                         }
-                        camera.focus(at: device, indicatorAt: norm, evDelta: evDelta)
+                        // screen 只用于画框；crop 交给分割器定主角，两者不可混用
+                        camera.focus(at: device, indicatorAt: screen,
+                                     subjectAt: crop, evDelta: evDelta)
                     },
                     onDoubleTap: {
                         camera.quickToggleZoom()
                         flashZoomHUD()
                     },
-                    onLongPress: { norm, device in
+                    onLongPress: { screen, crop, device in
                         zoomHUD = nil
-                        camera.lockExposureAndFocus(at: device, indicatorAt: norm)
+                        camera.lockExposureAndFocus(at: device, indicatorAt: screen,
+                                                    subjectAt: crop)
                     },
                     onPinchBegin: { pinchBaseZoom = camera.displayZoom },
                     onPinchChange: { scale in
@@ -1335,8 +1361,10 @@ struct ContentView: View {
                         paramRow("画质优先", a.quality)
                     }
                     paramRow("画幅", camera.aspectRatio.rawValue)
+                    // v0.11.17：虚化不再依赖深度图，改用语义分割。这两行的旧文案
+                    // （「不支持」）会让人误以为功能坏了，改成实际使用的引擎。
+                    paramRow("虚化引擎", "语义分割（无需深度图）")
                     paramRow("深度图采集", camera.supportsDepthData ? "支持" : "不支持")
-                    paramRow("人像分割 matte", camera.supportsPortraitMatte ? "支持" : "不支持")
                 }
 
                 if selectedID == "portrait_bokeh_beauty" || camera.lastPortraitSource != nil {
