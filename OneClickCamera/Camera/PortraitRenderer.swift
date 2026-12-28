@@ -37,6 +37,22 @@ struct PortraitSource {
 enum PortraitRenderer {
     private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
+    /// UIImage.Orientation 与 CGImagePropertyOrientation 语义同名但原始数值不同，
+    /// 按 Apple 官方兼容性映射转换（不能直接用 rawValue 或构造器）。
+    private static func cgOrientation(from ui: UIImage.Orientation) -> CGImagePropertyOrientation {
+        switch ui {
+        case .up: return .up
+        case .upMirrored: return .upMirrored
+        case .down: return .down
+        case .downMirrored: return .downMirrored
+        case .left: return .left
+        case .leftMirrored: return .leftMirrored
+        case .right: return .right
+        case .rightMirrored: return .rightMirrored
+        @unknown default: return .up
+        }
+    }
+
     // MARK: 焦点距离
 
     /// 在显示坐标系的 focusPoint（左上原点归一化）处取深度中位数。
@@ -60,7 +76,7 @@ enum PortraitRenderer {
         let display = focusPoint
             ?? (source.flatMap { preferredFocusPoint(in: $0) })
             ?? CGPoint(x: 0.5, y: 0.5)
-        let cgOrientation = CGImagePropertyOrientation(orientation)
+        let cgOrientation = cgPropertyOrientation(from: orientation)
         let toDisplay = CIImage(cvPixelBuffer: buf).orientationTransform(for: cgOrientation)
         let raw = display.applying(toDisplay.inverted())
         let cx = min(max(Int(raw.x.rounded()), 0), w - 1)
@@ -96,7 +112,7 @@ enum PortraitRenderer {
 
         // CIImage(image:) 不应用 UIImage.imageOrientation，必须显式旋正到显示坐标系，
         // 否则后续 matte / 深度掩膜会与照片差 90°。
-        let cgOrientation = CGImagePropertyOrientation(source.imageOrientation)
+        let cgOrientation = cgPropertyOrientation(from: source.imageOrientation)
         let rawCI = CIImage(image: source) ?? CIImage(cgImage: cgImage)
         let baseCI = rawCI.oriented(cgOrientation)
         let extent = baseCI.extent
@@ -208,7 +224,7 @@ enum PortraitRenderer {
         defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
         guard let srcBase = CVPixelBufferGetBaseAddress(buf) else { return nil }
         let srcRB = CVPixelBufferGetBytesPerRow(buf)
-        let cgOrientation = CGImagePropertyOrientation(orientation)
+        let cgOrientation = cgPropertyOrientation(from: orientation)
         let toDisplay = CIImage(cvPixelBuffer: buf).orientationTransform(for: cgOrientation)
         let rawPoint = focusPoint.applying(toDisplay.inverted())
         let fx = CGFloat(w) * rawPoint.x
@@ -284,13 +300,15 @@ enum PortraitRenderer {
 
     /// 在旋正后的成片上找最大人脸中心（显示坐标系，左上原点归一化）
     static func preferredFocusPoint(in source: UIImage) -> CGPoint? {
-        let cgOrientation = CGImagePropertyOrientation(source.imageOrientation)
+        let cgOrientation = cgPropertyOrientation(from: source.imageOrientation)
         guard let rawCI = CIImage(image: source) else { return nil }
         return largestFaceCenter(in: detectFaces(in: rawCI.oriented(cgOrientation)))
     }
 
     private static func largestFaceCenter(in faces: [VNFaceObservation]) -> CGPoint? {
-        guard let face = faces.max(by: { $0.boundingBox.area < $1.boundingBox.area }) else { return nil }
+        guard let face = faces.max(by: {
+            $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height
+        }) else { return nil }
         let r = face.boundingBox
         // Vision 归一化坐标原点在左下，转成左上原点
         return CGPoint(x: r.midX, y: 1.0 - r.midY)
