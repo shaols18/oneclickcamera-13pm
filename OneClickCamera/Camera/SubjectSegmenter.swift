@@ -100,27 +100,45 @@ enum SubjectSegmenter {
         }
 
         var distinct = Set<UInt8>()
+        // 同时统计每个实例的像素数，用来在「点空」时选出最大主体。
+        // 用固定 256 大小的数组，比 Dictionary 遍历更快，也不会在热路径上分配。
+        var pixelCount = [Int](repeating: 0, count: 256)
         for y in 0..<h {
             let row = src.advanced(by: y * srcRB).assumingMemoryBound(to: UInt8.self)
             for x in 0..<w where row[x] != 0 {
                 distinct.insert(row[x])
+                pixelCount[Int(row[x])] += 1
             }
         }
         let count = distinct.count
         guard count > 0 else { return nil }
 
         let base = (kind == .person) ? "person" : "object"
-        // 点了背景：不虚化，交给调用方提示「未识别到主体」。
-        // 画面里明明有东西却把整片糊掉，比不糊更让人困惑。
-        let hit = (tapPoint == nil) || targetValue != 0
-        if !hit {
-            guard let blank = makeMask(w, h) else { return nil }
-            return Result(mask: blank, tappedSubject: false,
-                          subjectCount: count, path: "miss")
+
+        // v0.11.18：点空不再直接放弃虚化。
+        // 旧行为是「点在背景上 → 不虚化 + 提示未识别到主体」，但实测这会被
+        // 当成「功能又坏了」：用户点歪一点就得不到任何景深，观感上等于失效。
+        // iPhone 的做法是点哪都有景深，因此这里改为**自动保最大主体清晰**。
+        var keepValue = targetValue
+        var tappedHit = (tapPoint == nil) || targetValue != 0
+        if !tappedHit {
+            // 选出像素数最多的实例（最大主体）作为保清晰对象
+            var bestValue: UInt8 = 0
+            var bestCount = 0
+            for v in distinct {
+                let c = pixelCount[Int(v)]
+                if c > bestCount {
+                    bestCount = c
+                    bestValue = v
+                }
+            }
+            guard bestValue != 0 else { return nil }
+            keepValue = bestValue
+            tappedHit = false   // 记录「这是兜底选的，不是点中的」，写进标定 CSV
         }
 
         // keep = 要保留的实例值。tapPoint 为 nil 时保留全部主体。
-        let keep: Set<UInt8> = tapPoint == nil ? distinct : [targetValue]
+        let keep: Set<UInt8> = tapPoint == nil ? distinct : [keepValue]
         guard let out = makeMask(w, h),
               let dst = CVPixelBufferGetBaseAddress(out) else { return nil }
         CVPixelBufferLockBaseAddress(out, [])
@@ -141,15 +159,25 @@ enum SubjectSegmenter {
             }
         }
         // 覆盖率保护：分割偶尔会给出退化结果（几乎全黑 = 没分到主体，
-        // 或几乎全白 = 把整幅背景都当成主体）。两种情况都必须当作「没识别到」
-        // 跳过虚化——否则全黑 mask 反转成全白，会把整张照片糊成一片。
+        // 或几乎全白 = 把整幅背景都当成主体）。两种情况都必须跳过虚化——
+        // 否则全黑 mask 反转成全白，会把整张照片糊成一片。
         let ratio = Double(kept) / Double(max(total, 1))
         if ratio < 0.005 || ratio > 0.98 {
-            return Result(mask: out, tappedSubject: false,
+            guard let blank = makeMask(w, h) else { return nil }
+            return Result(mask: blank, tappedSubject: false,
                           subjectCount: count, path: "miss")
         }
-        let path = (tapPoint == nil) ? "\(base)-all" : base
-        return Result(mask: out, tappedSubject: true, subjectCount: count, path: path)
+        // path 区分：`person`/`object` = 点中；`person-auto`/`object-auto` = 点空后兜底；
+        // `-all` = 无点按信息保留全部主体。
+        let path: String
+        if tapPoint == nil {
+            path = "\(base)-all"
+        } else if tappedHit {
+            path = base
+        } else {
+            path = "\(base)-auto"
+        }
+        return Result(mask: out, tappedSubject: tappedHit, subjectCount: count, path: path)
     }
 
     // MARK: iOS 16 回退（全体人分割）

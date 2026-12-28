@@ -213,6 +213,9 @@ enum PortraitRenderer {
                 mask = matteMask
                 pathUsed = "matte"
             } else if let depth = depthData {
+                // 第三级回退：真拿到深度图时仍可用（本机 1x 单颗广角拿不到，
+                // 但换成双/三摄虚拟设备时这条路有效）。pathUsed 保持 "none"
+                // 表示这一级也没成，调用方会按「未取到可用分割结果」提示。
                 mask = makeDepthMask(depthData: depth,
                                      focusDistance: effectiveFocus,
                                      focusPoint: chosenPoint,
@@ -221,9 +224,14 @@ enum PortraitRenderer {
                 pathUsed = mask == nil ? "none" : "depth"
             }
 
-            // 点在主体外（miss）：分割给的是全黑「保留」mask，
-            // 反转后变成全白 → 会把整张图糊掉。这种情况必须直接跳过虚化。
-            if let mask = mask, tappedSubject {
+            // v0.11.18：判断依据从 `tappedSubject` 改为 `path != "miss"`。
+            // 原因：点空后兜底保最大主体（path 为 "person-auto"/"object-auto"）
+            // 时 tappedSubject 故意记为 false（表示「不是点中的，是兜底选的」，
+            // 写进标定 CSV 用），但虚化**必须照做**。若仍用 tappedSubject 当门槛，
+            // 兜底路径会被静默跳过，等于又把虚化关掉了。
+            // 只有真正的退化情况（path == "miss"，mask 全黑）才跳过，
+            // 否则反转成全白会把整张照片糊成一片。
+            if let mask = mask, pathUsed != "miss" {
                 let radius = extent.width * blur.radiusFactor
                 let blurred = baseCI.clampedToExtent()
                     .applyingFilter("CIGaussianBlur", parameters: ["inputRadius": radius])

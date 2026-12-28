@@ -618,9 +618,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             return lastWarnings
         }
         warnings.append(contentsOf: PresetValidation.issues(for: preset, caps: caps))
-        if preset.id == "portrait_bokeh_beauty" && !photoOutput.isDepthDataDeliverySupported {
-            warnings.append("当前设备不支持深度图采集，人像虚化将退化为原图")
-        }
+        // v0.11.18：删掉「不支持深度图采集，人像虚化将退化为原图」这条警告。
+        // 虚化已改用语义分割，不再需要深度图；这条提示会在本机（单颗广角、
+        // 无深度采集）永久误报「会退化」，让用户以为功能坏了。
 
         do {
             try device.lockForConfiguration()
@@ -1189,15 +1189,23 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             let rawImage = pending.images.last ?? image
             let finalData = resolved.data
 
-            // 人像场景：v0.11.17 起不再用深度图当门槛。
-            // 旧写死 `let depth = photo.depthData` 作为 if 条件，而 1x 单颗广角拿不到
-            // depthData（Apple 要求深度必须用 dual/triple 虚拟设备），于是整条人像分支
-            // 从不执行——这才是「换了分割引擎还是完全不虚化」的真正原因。
-            // 现在只要景深档位不是「关」，或美颜强度大于 0，就走渲染。
-            if pending.record.presetID == "portrait_bokeh_beauty",
-               self.portraitBlur != .off || self.beautyStrength > 0.01 {
+            // 虚化与美颜：v0.11.18 起**不再绑定场景**。
+            //
+            // 连踩两次坑，都是同一个毛病——把功能挂在错误的门槛上：
+            // 1) v0.11.16 及以前写死 `let depth = photo.depthData`，而 1x 单颗广角拿不到
+            //    深度图（Apple 要求深度必须用 dual/triple 虚拟设备）→ 分支从不执行；
+            // 2) v0.11.17 修了深度门槛，却仍要求 presetID == "portrait_bokeh_beauty"，
+            //    而那个预设的名字是「人像 · 虚化美颜」——拍咖啡杯、静物、美食时
+            //    用户选的是「室内窗边美食 / 静物」等预设，于是条件为假，
+            //    **虚化代码一行都不会执行**。用户拍物体永远得不到虚化。
+            //
+            // 现在只按用户的选择决定：景深档位不是「关」就虚化，美颜>0 就美颜。
+            // 面板里的「背景虚化：关/轻/中/强」成为唯一开关，对所有场景一视同仁。
+            let wantsBlur = self.portraitBlur != .off
+            let wantsBeauty = self.beautyStrength > 0.01
+            if wantsBlur || wantsBeauty {
                 self.isPortraitRendering = true
-                self.statusText = "人像虚化与美颜处理中…"
+                self.statusText = wantsBlur ? "虚化处理中…" : "美颜处理中…"
                 let blur = self.portraitBlur
                 let beauty = self.beautyStrength
                 let aspect = self.aspectRatio
@@ -1281,15 +1289,22 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 guard let self = self else { return }
                 if success {
                     // v0.11.17：按实际渲染结果给反馈，不再一律说「已保存人像」。
-                    // 点在背景上时明确告知未虚化，否则用户会以为功能又坏了。
+                    // v0.11.18：增加 -auto（点空后自动保最大主体）分支。
                     if outcome.path == "miss" {
-                        self.statusText = "未识别到主体（点在了背景上），本次未虚化"
+                        self.statusText = "未识别到主体，本次未虚化"
                     } else if outcome.path == "none" {
-                        self.statusText = "已保存（未虚化：景深档位为「关」）"
+                        // path=none 有两种含义，必须区分，否则只开美颜时会误报「景深为关」
+                        self.statusText = blur == .off
+                            ? "已保存（仅美颜，未虚化）"
+                            : "已保存（未虚化：未取到可用的分割结果）"
+                    } else if outcome.path.hasSuffix("-auto") {
+                        // 点在背景上，自动保了画面里最大的主体
+                        let kind = outcome.path.hasPrefix("person") ? "人物" : "物体"
+                        self.statusText = "已保存（点在空白处，自动保\(kind)清晰，其余虚化）"
                     } else if outcome.path.hasPrefix("person") || outcome.path.hasPrefix("object") {
-                        self.statusText = "已保存（主体 \(outcome.path)，右上角可再调景深）"
+                        self.statusText = "已保存（点中主体：\(outcome.path)，其余虚化）"
                     } else {
-                        self.statusText = "已保存人像（右上角可再调景深）"
+                        self.statusText = "已保存（\(outcome.path)）"
                     }
                     var rec = record
                     rec.proRAW = isProxy

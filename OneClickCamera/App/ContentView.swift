@@ -1367,19 +1367,28 @@ struct ContentView: View {
                     paramRow("深度图采集", camera.supportsDepthData ? "支持" : "不支持")
                 }
 
-                if selectedID == "portrait_bokeh_beauty" || camera.lastPortraitSource != nil {
-                    Section("人像景深与美颜") {
-                        Picker("背景虚化", selection: $camera.portraitBlur) {
-                            ForEach(PortraitBlurLevel.allCases) { Text($0.rawValue).tag($0) }
-                        }
-                        HStack {
-                            Text("轻度美颜")
-                            Spacer()
-                            Text("\(Int(camera.beautyStrength * 100))%")
-                                .font(.subheadline.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $camera.beautyStrength, in: 0...1, step: 0.1)
+                // v0.11.18：虚化/美颜面板不再只在人像场景显示。
+                // 虚化已与场景解耦，任何预设下都能调；藏起来等于让人找不到开关。
+                Section("景深与美颜") {
+                    Picker("背景虚化", selection: $camera.portraitBlur) {
+                        ForEach(PortraitBlurLevel.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    HStack {
+                        Text("轻度美颜")
+                        Spacer()
+                        Text("\(Int(camera.beautyStrength * 100))%")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $camera.beautyStrength, in: 0...1, step: 0.1)
+                    Text("虚化对任何场景生效：点一下屏幕，你点的那个主体保清晰，其余虚化。"
+                         + "点在空白处会自动保画面中最大的主体。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                if camera.lastPortraitSource != nil {
+                    Section("上一张可再调") {
                         if camera.lastPortraitSource != nil {
                             Button(camera.isPortraitRendering ? "处理中…" : "按当前设置另存为新照片") {
                                 camera.reRenderAndSavePortrait()
@@ -1387,11 +1396,7 @@ struct ContentView: View {
                             .disabled(camera.isPortraitRendering)
                             Text(camera.lastPortraitSource?.portraitMatte != nil
                                  ? "本次已用系统人像分割 matte 虚化；取景器不预览景深，不支持系统人像光效。"
-                                 : "本次使用深度图虚化（未取得人像分割 matte）；取景器不预览景深，不支持系统人像光效。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("选「人像 · 虚化美颜」拍一张后，可在此重新调节景深并另存。")
+                                 : "本次用语义分割虚化（无需深度图）；取景器不预览景深，不支持系统人像光效。")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
