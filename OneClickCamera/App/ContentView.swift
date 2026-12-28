@@ -1389,17 +1389,15 @@ struct ContentView: View {
 
                 if camera.lastPortraitSource != nil {
                     Section("上一张可再调") {
-                        if camera.lastPortraitSource != nil {
-                            Button(camera.isPortraitRendering ? "处理中…" : "按当前设置另存为新照片") {
-                                camera.reRenderAndSavePortrait()
-                            }
-                            .disabled(camera.isPortraitRendering)
-                            Text(camera.lastPortraitSource?.portraitMatte != nil
-                                 ? "本次已用系统人像分割 matte 虚化；取景器不预览景深，不支持系统人像光效。"
-                                 : "本次用语义分割虚化（无需深度图）；取景器不预览景深，不支持系统人像光效。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                        Button(camera.isPortraitRendering ? "处理中…" : "按当前设置另存为新照片") {
+                            camera.reRenderAndSavePortrait()
                         }
+                        .disabled(camera.isPortraitRendering)
+                        Text(camera.lastPortraitSource?.portraitMatte != nil
+                             ? "本次已用系统人像分割 matte 虚化；取景器不预览景深，不支持系统人像光效。"
+                             : "本次用语义分割虚化（无需深度图）；取景器不预览景深，不支持系统人像光效。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
