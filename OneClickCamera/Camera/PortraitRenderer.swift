@@ -73,9 +73,8 @@ enum PortraitRenderer {
         guard let base = CVPixelBufferGetBaseAddress(buf) else { return 0 }
         let rb = CVPixelBufferGetBytesPerRow(buf)
 
-        let display = focusPoint
-            ?? (source.flatMap { preferredFocusPoint(in: $0) })
-            ?? CGPoint(x: 0.5, y: 0.5)
+        let detected = source.flatMap { preferredFocusPoint(in: $0) }
+        let display = focusPoint ?? detected ?? CGPoint(x: 0.5, y: 0.5)
         let cgOrientation = cgPropertyOrientation(from: orientation)
         let toDisplay = CIImage(cvPixelBuffer: buf).orientationTransform(for: cgOrientation)
         let raw = display.applying(toDisplay.inverted())
@@ -121,7 +120,8 @@ enum PortraitRenderer {
 
         // 1. 背景虚化：系统人像分割 matte 优先，未拿到时退回深度+焦点带
         if blur != .off {
-            let chosenPoint = focusPoint ?? largestFaceCenter(in: faces) ?? CGPoint(x: 0.5, y: 0.5)
+            let facePoint = largestFaceCenter(in: faces)
+            let chosenPoint = focusPoint ?? facePoint ?? CGPoint(x: 0.5, y: 0.5)
             let mask: CIImage?
             if let matte = portraitMatte,
                let matteMask = backgroundMask(from: matte, orientation: cgOrientation,
@@ -258,9 +258,11 @@ enum PortraitRenderer {
                 if d.isFinite && d > 0.05 && d < 30 {
                     let depthDelta = abs(d - focus)
                     let spatialDelta = hypot(CGFloat(x) - fx, CGFloat(y) - fy)
-                    let tDepth = (depthDelta - clearBand) / falloff
-                    let tSpatial = (spatialDelta - spatialBand) / (spatialBand * 3.0)
-                    let t = max(min(max(tDepth, 0), 1), min(max(tSpatial, 0), 1) * 0.45)
+                    let tDepthRaw = Float((depthDelta - clearBand) / falloff)
+                    let tDepth = min(max(tDepthRaw, 0), 1)
+                    let tSpatialRaw = Float((spatialDelta - spatialBand) / (spatialBand * 3.0))
+                    let tSpatial = min(max(tSpatialRaw, 0), 1) * 0.45
+                    let t = max(tDepth, tSpatial)
                     maskValue = min(max(t, 0), 1)
                 } else {
                     // 深度无效处不强行虚化，避免主体反光面被糊掉
