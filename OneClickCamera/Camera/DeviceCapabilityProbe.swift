@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import UIKit
 
 /// v0.11.22 一次性设备能力探测。
 ///
@@ -17,18 +18,27 @@ import Foundation
 ///
 /// 探测结果写入 `Documents/device_caps.txt`，可用 `pymobiledevice3 apps pull` 取回。
 /// 只在 DEBUG 或首次启动时执行，不影响正常拍照流程。
+///
+/// 注意：`probe()` 里会创建 AVCaptureSession 与 AVCaptureDeviceInput，
+/// 这些类型在 Swift 6 并发模型下不是 Sendable，因此整段探测刻意串行地跑在
+/// 单一后台队列里（从不跨队列共享实例），避免并发检查与真实竞争。
 enum DeviceCapabilityProbe {
 
     private static let fileName = "device_caps.txt"
     private static let flagKey = "capsProbeVersion"
 
     /// 每个版本探测一次即可（结果不会变）。用 flag 避免每次启动都跑。
+    ///
+    /// 放到后台队列：要为 6 种设备各建一个 AVCaptureSession 并配 input/output，
+    /// 在启动时同步跑会明显拖慢首帧，用户会看到黑屏。探测只写文件，不需要界面。
     static func runOnceIfNeeded() {
         let done = UserDefaults.standard.integer(forKey: flagKey)
         guard done < 1 else { return }
         UserDefaults.standard.set(1, forKey: flagKey)
-        let text = probe()
-        write(text)
+        DispatchQueue.global(qos: .utility).async {
+            let text = probe()
+            write(text)
+        }
     }
 
     static func probe() -> String {
