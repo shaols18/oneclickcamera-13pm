@@ -12,8 +12,10 @@ final class CalibrationLog {
     /// v0.11.21 新增 seg_coverage / seg_tap_coverage / seg_source
     /// （保留区占画面比例、点中实例占比、结果来源 —— 用于定位人像分割误检）；
     /// v0.11.23 新增 wb_target_kelvin / wb_current_kelvin
-    /// （软件色温校正的目标值与拍摄瞬间实测值 —— 用于确认校色真的按设计生效）。
-    private let header = "timestamp,preset_id,preset_name,device_model,ios_version,lens,actual_iso,actual_shutter_s,actual_wb_kelvin,ev_bias,user_ev_delta,quality,proraw,fallback_reason,user_rating,deleted,zoom_factor,render_path,focus_m,tap_x,tap_y,subject_count,tapped_subject,seg_coverage,seg_tap_coverage,seg_source,wb_target_kelvin,wb_current_kelvin\n"
+    /// （软件色温校正的目标值与拍摄瞬间实测值 —— 用于确认校色真的按设计生效）；
+    /// v0.12.0 新增 exposure_locked
+    /// （1=ISO/快门真被锁死可复现，0=退回自动 —— 标准化摄影的核心指标）。
+    private let header = "timestamp,preset_id,preset_name,device_model,ios_version,lens,actual_iso,actual_shutter_s,actual_wb_kelvin,ev_bias,user_ev_delta,quality,proraw,fallback_reason,user_rating,deleted,zoom_factor,render_path,focus_m,tap_x,tap_y,subject_count,tapped_subject,seg_coverage,seg_tap_coverage,seg_source,wb_target_kelvin,wb_current_kelvin,exposure_locked\n"
 
     private var fileURL: URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -48,7 +50,8 @@ final class CalibrationLog {
             String(format: "%.3f", r.segTapCoverage),
             r.segSource,
             String(format: "%.0f", r.wbTargetKelvin),
-            String(format: "%.0f", r.wbCurrentKelvin)
+            String(format: "%.0f", r.wbCurrentKelvin),
+            String(r.exposureLocked)
         ].map(Self.escape).joined(separator: ",") + "\n"
         guard let data = line.data(using: .utf8) else { return }
         if let handle = try? FileHandle(forWritingTo: fileURL) {

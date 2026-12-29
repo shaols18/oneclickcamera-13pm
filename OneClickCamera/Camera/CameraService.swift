@@ -43,6 +43,11 @@ struct CaptureRecord: Codable {
     /// 实际偏移量与预期不同。记下两端值才能判断校色是否按设计工作。
     var wbTargetKelvin: Float = -1
     var wbCurrentKelvin: Float = -1
+    /// v0.12.0：「标准化摄影」的核心指标。
+    /// 1 = 本次拍摄 ISO/快门按预设真正锁死（参数可复现）；
+    /// 0 = 该镜头不支持手动曝光或参数越界，退回了自动（不可复现）。
+    /// 没有这一列，就无法证明"同场景两次拍摄参数一致"。
+    var exposureLocked: Int = -1
 }
 
 // MARK: - 画幅
@@ -96,6 +101,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     /// v0.11.23：当前是否在用双摄虚拟设备（能拿深度图）。
     /// false 表示回退到单颗广角，此时虚化靠纯语义分割、色温由硬件精确指定。
     @Published private(set) var isUsingDualCamera = false
+    /// v0.12.0：本次拍摄的曝光是否真的被锁死（ISO/快门按预设固定，而非自动）。
+    /// 「标准化摄影」的核心指标：true = 参数可复现，false = 该场景退回了自动。
+    @Published private(set) var lastExposureLocked = false
     /// 双摄虚拟设备上 videoZoomFactor = 1.0 对应的实际等效倍率。
     /// builtInDualCamera 为 1.0；builtInDualWideCamera 为 0.5（最宽组件是超广角）。
     private var dualBaseZoom: CGFloat = 1.0
@@ -292,43 +300,28 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         session.beginConfiguration()
         session.sessionPreset = .photo
 
-        // v0.11.24：优先 builtInDualWideCamera，而不是 builtInDualCamera。
+        // v0.12.0：主摄回到单颗实体广角，彻底放弃虚拟多摄。
         //
-        // Apple 要求深度采集必须用 dual/triple 虚拟融合设备。真机实测（0.11.22 探测）：
-        //   builtInWideAngleCamera      depth=不支持  customWB=支持
-        //   builtInDualCamera           depth=支持    customWB=不支持
-        //   builtInDualWideCamera       depth=支持    customWB=不支持
-        // 两者都能拿深度，但**组成镜头不同**，这决定了变焦能不能用：
+        // 为什么撤掉 0.11.23/0.11.24 的双摄方案：
         //
-        //   builtInDualCamera     = 广角 + 长焦  → videoMinZoom = 1.0，没有超广角，
-        //                          点 0.5x 会被下限夹回 1.0，按钮按了画面不动；
-        //                          3x 走长焦 + 语义分割，深度边缘精度反而下降。
-        //   builtInDualWideCamera = 超广角 + 广角 → videoMinZoom 仍报 1.0，但 factor
-        //                          1.0 就是 0.5x，0.5/1/3 全档可用，且拍虚化用 1x
-        //                          （= factor 2.0）走的是纯广角，深度最准。
+        // 双摄虚拟设备（builtInDualCamera / builtInDualWideCamera）唯一的好处是
+        // 能采深度图，用来做背景虚化。但虚化已决定不做——iPhone 原生的计算摄影
+        // 追不上，用户用原生相机更省事。既然不要深度，双摄就只剩坏处：
         //
-        // 所以改成 DualWide 优先。失去的"精确色温"已由软件层
-        // PortraitRenderer.applySoftwareWhiteBalance 补上，不再是障碍。
+        //  · 虚拟设备不支持 .custom 曝光模式（能力探测实测），
+        //    而"标准化摄影"的核心就是锁死 ISO 与快门。用双摄就锁不住，自相矛盾。
+        //  · 虚拟设备不支持自定义白平衡增益（customWB=false），
+        //    而场景预设需要精确色温（如钨丝灯 3200K）。
+        //  · 双摄的 videoZoomFactor 是数码变焦，与"切换实体镜头"是两套模型。
+        //    两套并存会让按钮高亮（依赖 activeLens）、倍率读数、画幅几何
+        //    互相打架——0.11.23/0.11.24 两版变焦"点了没反应"就是这么来的。
+        //  · 双摄还会改变画幅基准，进一步搅乱取景与成片的一致性。
         //
-        // 若设备没有双摄（老机型），退回单颗广角，此时虚化退回纯语义分割，功能不失效。
+        // 所以回到 LensKey.avDeviceType 原本的设计（它的注释早就写明"绝不可使用"
+        // 虚拟设备）：三颗实体镜头各司其职，变焦 = 真换镜头，曝光与白平衡可锁。
         let device: AVCaptureDevice
-        let usingDual: Bool
-        // 双摄虚拟设备的 videoZoomFactor 是相对「最宽的那个组成镜头」的。
-        //   builtInDualWideCamera = 超广角 + 广角  → factor 1.0 是 0.5x（基准 0.5）
-        //   builtInDualCamera     = 广角 + 长焦    → factor 1.0 是 1.0x（基准 1.0）
-        // 两者基准不同，必须分开记，否则倍率读数和换算会整整差一倍。
-        var dualBaseZoom: CGFloat = 1.0
-        if let dualWide = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) {
-            device = dualWide
-            usingDual = true
-            dualBaseZoom = 0.5
-        } else if let dual = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back) {
-            device = dual
-            usingDual = true
-            dualBaseZoom = 1.0
-        } else if let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) {
+        if let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) {
             device = wide
-            usingDual = false
         } else {
             session.commitConfiguration()
             throw NSError(domain: "CameraService", code: 2,
@@ -343,8 +336,6 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         session.addInput(input)
         videoInput = input
         activeLens = .wide
-        self.isUsingDualCamera = usingDual
-        self.dualBaseZoom = dualBaseZoom
         displayZoom = 1.0
 
         guard session.canAddOutput(photoOutput) else {
@@ -886,6 +877,58 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         CMTimeMakeWithSeconds(seconds, preferredTimescale: 1_000_000)
     }
 
+    /// 安全地设置自定义曝光（v0.12.0）。
+    ///
+    /// 为什么必须包一层：`setExposureModeCustom(duration:iso:)` 对越界参数**不返回错误，
+    /// 而是抛 Objective-C 异常**，Swift 的 try/catch 根本接不住，进程当场 abort。
+    /// 真机崩溃栈已确认这一点（0.11.25 及更早，一按快门就退出）：
+    ///
+    ///   objc_exception_throw
+    ///   -[AVCaptureFigVideoDevice _setExposureModeCustomWithLensAperture:duration:ISO:...]
+    ///   → Abort trap: 6
+    ///
+    /// 之前只判断了「预设想不想锁」，没判断「这台设备能不能锁」、也没检查
+    /// 「锁进去的值是否真的在设备允许范围内」。虚拟多摄设备完全不支持 .custom，
+    /// 于是每按一次快门必崩。
+    ///
+    /// 现在三道闸：
+    ///  1. 设备必须支持 .custom 模式，否则直接放弃（返回原因）；
+    ///  2. ISO 必须落在该 format 的真实 min/max 内；
+    ///  3. 快门必须落在该 format 的真实 min/max 内，且非 0/非 NaN。
+    @discardableResult
+    private func setCustomExposureSafely(iso: Double, seconds: Double,
+                                         device: AVCaptureDevice) -> String? {
+        guard device.isExposureModeSupported(.custom) else {
+            return "该镜头不支持手动曝光，已用自动"
+        }
+        let fmt = device.activeFormat
+        let isoLo = Double(fmt.minISO), isoHi = Double(fmt.maxISO)
+        let shLo = CMTimeGetSeconds(fmt.minExposureDuration)
+        let shHi = CMTimeGetSeconds(fmt.maxExposureDuration)
+
+        // 边界本身可能异常（个别 format 报 inf），先做可用性判断
+        guard isoLo.isFinite, isoHi.isFinite, isoLo > 0, isoHi >= isoLo,
+              shLo.isFinite, shHi.isFinite, shLo > 0, shHi >= shLo else {
+            return "该镜头曝光范围读数异常，已用自动"
+        }
+        guard seconds.isFinite, seconds > 0 else {
+            return "目标快门无效，已用自动"
+        }
+
+        let safeISO = Float(min(max(Float(iso), Float(isoLo)), Float(isoHi)))
+        let safeSeconds = min(max(seconds, shLo), shHi)
+
+        do {
+            try device.lockForConfiguration()
+            device.setExposureModeCustom(duration: cmTime(seconds: safeSeconds),
+                                         iso: safeISO, completionHandler: nil)
+            device.unlockForConfiguration()
+            return nil
+        } catch {
+            return "锁定曝光失败：\(error.localizedDescription)"
+        }
+    }
+
     // MARK: 拍摄
 
     /// 先设 EV，等 AE 收敛后再采样并按需限幅，完成后回调执行拍照。
@@ -929,6 +972,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         var targetISO = sampledISO
         var targetShutter = sampledShutter
         var lock = false
+        var lockApplied = false
         var note: String? = nil
 
         if preset.usesCustomExposure {
@@ -946,14 +990,18 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         }
 
         if lock {
-            do {
-                try device.lockForConfiguration()
-                device.setExposureModeCustom(duration: cmTime(seconds: targetShutter),
-                                             iso: targetISO, completionHandler: nil)
-                device.unlockForConfiguration()
+            // v0.12.0：不再直接调 setExposureModeCustom——越界会抛 ObjC 异常闪退。
+            // 统一走安全封装：不能锁就退回自动，绝不能崩。
+            if let failure = setCustomExposureSafely(iso: targetISO, seconds: targetShutter,
+                                                     device: device) {
+                // 没锁成功：把回报值改成设备当下的真实状态，避免 CSV 记假数据
+                targetISO = Double(device.iso)
+                targetShutter = CMTimeGetSeconds(device.exposureDuration)
+                lock = false
+                note = (note.map { $0 + "；" } ?? "") + failure
+            } else {
                 restoreAutoExposureAfterCapture = preset.hasBoundedExposure
-            } catch {
-                lastWarnings = presetWarnings + ["限幅曝光失败：\(error.localizedDescription)"]
+                lockApplied = true
             }
         } else {
             restoreAutoExposureAfterCapture = false
@@ -967,6 +1015,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             quality: preset.usesSpeedQuality ? "speed" : "quality"
         )
         lastWarnings = presetWarnings + (note.map { [$0] } ?? [])
+        lastExposureLocked = lockApplied
         completion()
     }
 
@@ -1464,6 +1513,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                         }
                         var rec = pending.record
                         rec.proRAW = isProxy
+                        // 没走虚化/色温处理的路径同样要记锁定状态，
+                        // 否则 CSV 里 exposure_locked 会是 -1，无法判断标准化有没有生效
+                        rec.exposureLocked = self.lastExposureLocked ? 1 : 0
                         self.lastCapturedRecord = rec
                         self.lastCapturedImage = UIImage(data: finalData) ?? pending.images.last
                     } else {
@@ -1539,6 +1591,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                     // v0.11.23：记录色温校正实际生效的两端值。
                     rec.wbTargetKelvin = outcome.wbTargetKelvin
                     rec.wbCurrentKelvin = outcome.wbCurrentKelvin
+                    rec.exposureLocked = self.lastExposureLocked ? 1 : 0
                     self.lastCapturedRecord = rec
                     self.lastCapturedImage = UIImage(data: data)
                 } else {
