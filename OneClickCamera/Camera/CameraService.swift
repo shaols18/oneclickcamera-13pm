@@ -1557,7 +1557,13 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                         // 否则 CSV 里 exposure_locked 会是 -1，无法判断标准化有没有生效
                         rec.exposureLocked = self.lastExposureLocked ? 1 : 0
                         self.lastCapturedRecord = rec
-                        self.lastCapturedImage = UIImage(data: finalData) ?? pending.images.last
+                        // v0.13.1：这里必须解码 outData（**已按比例裁剪**的那份），
+                        // 不能再用 finalData（未裁的完整 4:3 帧）。
+                        // 存进相册的是 outData，预览却显示 finalData，
+                        // 于是用户选 16:9 / 1:1 时，App 内看到的是完整画幅、
+                        // 相册里却是裁好的构图 —— 正是「看到的不等于拍到的」。
+                        // 预览的唯一职责是如实呈现成片，这里没有第二种选择。
+                        self.lastCapturedImage = UIImage(data: outData) ?? pending.images.last
                         self.lastCapturedAssetID = assetID
                         self.lastCapturedData = outData
                     } else {
