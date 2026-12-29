@@ -38,6 +38,11 @@ struct CaptureRecord: Codable {
     var segCoverage: Float = -1
     var segTapCoverage: Float = -1
     var segSource: String = "-"
+    /// v0.11.23 诊断：软件色温校正是否真的执行了。
+    /// 只写 `target > 1000` 不代表生效——若 current 读不到会退回 5500K 参考，
+    /// 实际偏移量与预期不同。记下两端值才能判断校色是否按设计工作。
+    var wbTargetKelvin: Float = -1
+    var wbCurrentKelvin: Float = -1
 }
 
 // MARK: - 画幅
@@ -88,6 +93,12 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
     @Published private(set) var isRunning = false
     @Published private(set) var activeLens: LensKey = .wide
+    /// v0.11.23：当前是否在用双摄虚拟设备（能拿深度图）。
+    /// false 表示回退到单颗广角，此时虚化靠纯语义分割、色温由硬件精确指定。
+    @Published private(set) var isUsingDualCamera = false
+    /// 双摄虚拟设备上 videoZoomFactor = 1.0 对应的实际等效倍率。
+    /// builtInDualCamera 为 1.0；builtInDualWideCamera 为 0.5（最宽组件是超广角）。
+    private var dualBaseZoom: CGFloat = 1.0
     @Published private(set) var activePreset: Preset?
     @Published private(set) var statusText = "准备中…"
     @Published private(set) var lastWarnings: [String] = []
@@ -281,12 +292,44 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         session.beginConfiguration()
         session.sessionPreset = .photo
 
-        guard let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
+        // v0.11.23：主摄改用双摄虚拟设备（builtInDualCamera），以换取真实深度图。
+        //
+        // 为什么必须换：Apple 要求深度采集必须用 dual/triple 这类虚拟融合设备。
+        // 真机实测（DeviceCapabilityProbe，0.11.22）：
+        //   builtInWideAngleCamera      depth=不支持  customWB=支持
+        //   builtInDualCamera           depth=支持    customWB=不支持
+        //   builtInDualWideCamera       depth=支持    customWB=不支持
+        //   builtInTripleCamera         depth=不支持  customWB=不支持（本机不可用）
+        // 所以想拿深度只能双摄；而失去的"精确色温"已由软件层
+        // PortraitRenderer.applySoftwareWhiteBalance 补上，不再是障碍。
+        //
+        // 双摄同时提供 0.5x/1x 两档，超广角不再需要单独切设备。
+        // 若某设备没有双摄（老机型），自动退回单颗广角，此时虚化退回纯语义分割，
+        // 功能不失效。
+        let device: AVCaptureDevice
+        let usingDual: Bool
+        // 双摄虚拟设备的 videoZoomFactor 是相对「最窄倍率的那个组成镜头」的。
+        //   builtInDualCamera     = 广角 + 长焦        → factor 1.0 就是 1.0x
+        //   builtInDualWideCamera = 超广角 + 广角      → factor 1.0 其实是 0.5x
+        // 两者基准不同，必须分开记，否则退回 dualWide 时读数会整整差一倍。
+        var dualBaseZoom: CGFloat = 1.0
+        if let dual = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back) {
+            device = dual
+            usingDual = true
+            dualBaseZoom = 1.0
+        } else if let dualWide = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) {
+            device = dualWide
+            usingDual = true
+            dualBaseZoom = 0.5
+        } else if let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) {
+            device = wide
+            usingDual = false
+        } else {
             session.commitConfiguration()
             throw NSError(domain: "CameraService", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "找不到后置主摄（builtInWideAngleCamera）"])
+                          userInfo: [NSLocalizedDescriptionKey: "找不到可用的后置摄像头"])
         }
-        let input = try AVCaptureDeviceInput(device: wide)
+        let input = try AVCaptureDeviceInput(device: device)
         guard session.canAddInput(input) else {
             session.commitConfiguration()
             throw NSError(domain: "CameraService", code: 3,
@@ -295,6 +338,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         session.addInput(input)
         videoInput = input
         activeLens = .wide
+        self.isUsingDualCamera = usingDual
+        self.dualBaseZoom = dualBaseZoom
         displayZoom = 1.0
 
         guard session.canAddOutput(photoOutput) else {
@@ -378,6 +423,13 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     private func internalZoomLimit(for key: LensKey, device: AVCaptureDevice) -> CGFloat {
         let hwMax = CGFloat(device.maxAvailableVideoZoomFactor)
         let hwMin = CGFloat(device.minAvailableVideoZoomFactor)
+        // v0.11.23：双摄虚拟设备的切换点由系统管理，且它自带 0.5x/1x 两档光学。
+        // 这里按「等效倍率」给上限：放宽到 3x，让预设里的 3x 仍可用
+        // （超出光学的部分由系统做数码变焦）。若不特殊处理，会被 activeLens
+        // 恒为 .wide 的 2.0 上限卡住，3x 预设直接失效。
+        if isUsingDualCamera {
+            return min(max(3.0 * dualBaseZoom, hwMin), hwMax)
+        }
         let softMax: CGFloat
         switch key {
         case .ultrawide: softMax = 2.0   // 0.5x -> 1.0x 等效
@@ -402,6 +454,13 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     }
 
     private func zoomFactorDidChange(_ rawFactor: CGFloat, device: AVCaptureDevice) {
+        // v0.11.23：双摄虚拟设备的 videoZoomFactor 需乘 dualBaseZoom 才等于等效倍率
+        // （builtInDualCamera 基准 1.0，builtInDualWideCamera 基准 0.5）。
+        // 若不区分，退回 dualWide 时 0.5x 会显示成 0.25x，读数全错。
+        if isUsingDualCamera {
+            displayZoom = rawFactor * dualBaseZoom
+            return
+        }
         let base: CGFloat
         switch activeLens {
         case .ultrawide: base = 0.5
@@ -415,6 +474,22 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     func setDisplayZoom(_ target: CGFloat) {
         guard let device = videoInput?.device else { return }
         let t = min(max(target, 0.5), 6.0)
+
+        // v0.11.23：用双摄时**绝不能再调 switchLens**。
+        //
+        // switchLens 会把设备换成单颗实体镜头（超广角/广角/长焦），
+        // 一换就失去深度采集能力，虚化立刻退回纯语义分割——等于变焦一下
+        // 就把刚修好的纵深虚化弄没了。双摄虚拟设备本身支持 0.5x~2x 连续变焦
+        // （实测 videoMaxZoom = 123.75，minZoom = 1.0），
+        // 所以在双摄会话内统一用 videoZoomFactor 完成全部倍率切换。
+        //
+        // 双摄的 videoZoomFactor 语义：元件基准见 dualBaseZoom。
+        // 显示倍率 t 换算成 factor 要除以基准（t=1.0 → factor 1.0 或 2.0）。
+        if isUsingDualCamera {
+            setZoomInternal(t / max(dualBaseZoom, 0.01), device: device)
+            statusText = String(format: "%.1fx（双摄·深度）", displayZoom)
+            return
+        }
 
         let wantedLens: LensKey
         let raw: CGFloat
@@ -612,7 +687,16 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             tappedFocusPoint = nil
             focusLockState = .auto
         }
-        if activeLens != wantedLens {
+        // v0.11.23：双摄模式下绝不 switchLens。
+        // 换预设时只把倍率换算成双摄内部的 videoZoomFactor——
+        // 一旦换成单颗实体镜头就失去深度图，纵深虚化当场失效。
+        if isUsingDualCamera {
+            if respectPresetLens, let device = videoInput?.device {
+                // 预设要求的等效倍率（0.5 / 1 / 3）换算成双摄内部 videoZoomFactor
+                // 时同样要除以基准倍率，否则 dualWide 上会整体偏移一倍。
+                setZoomInternal(displayZoom / max(dualBaseZoom, 0.01), device: device)
+            }
+        } else if activeLens != wantedLens {
             if !switchLens(wantedLens, targetZoom: 1.0) {
                 warnings.append("\(wantedLens.label) 不可用，已沿用 \(activeLens.label)")
             }
@@ -680,6 +764,11 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                device.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
                 applyWhiteBalance(kelvin: Float(kelvin), device: device)
             } else if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                // 双摄虚拟设备不支持自定义增益（实测 customWB=false），
+                // 这里只能保持自动。真正的色温校正在出片阶段由
+                // PortraitRenderer.applySoftwareWhiteBalance 做——它需要读到
+                // **拍摄瞬间**稳定的白平衡增益，否则 currentKelvin 一直在漂，
+                // 校色等于没做。所以拍照前会临时锁一次增益，见 lockWhiteBalanceForCapture。
                 device.whiteBalanceMode = .continuousAutoWhiteBalance
             }
 
@@ -1028,7 +1117,44 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         pendingSettings[settings.uniqueID] = PendingShot(record: record, totalFrames: frames, flashMode: flash)
         statusText = frames > 1 ? "连拍降噪 1/\(frames)…" : (burst ? "连拍中…" : "拍摄中…")
         applyCaptureRotation(captureRotationAngle)  // 确保 EXIF 方向与当前界面一致
+        lockWhiteBalanceForCapture()
         photoOutput.capturePhoto(with: settings, delegate: self)
+    }
+
+    /// 拍照瞬间锁一次白平衡增益，让软件色温校正拿到稳定参考（v0.11.23）。
+    ///
+    /// 背景：双摄虚拟设备 isLockingWhiteBalanceWithCustomDeviceGainsSupported = false，
+    /// 无法指定精确色温，只能走 continuousAutoWhiteBalance。而软件层校色需要知道
+    /// 「这张照片是在什么色温下拍的」——增益一直在自动漂，读到的值就是随机的。
+    ///
+    /// 这里不改变色温，只是把当时系统已经调好的增益**冻住一拍**：
+    ///  · 只锁 .locked 模式，不改增益值，所以画面颜色不变；
+    ///  · 拍完立刻恢复自动，取景不会变味。
+    /// 这样 currentKelvin 就与传感器实际状态严格对应，校色才成立。
+    private func lockWhiteBalanceForCapture() {
+        guard let device = videoInput?.device,
+              device.isWhiteBalanceModeSupported(.locked),
+              device.whiteBalanceMode != .locked else { return }
+        do {
+            try device.lockForConfiguration()
+            device.whiteBalanceMode = .locked
+            device.unlockForConfiguration()
+        } catch {
+            // 锁不上不影响拍照，只是色温校正精度略降，不必打断用户
+        }
+    }
+
+    /// 拍完把白平衡交还自动，否则取景会一直停在拍照瞬间的色温上。
+    private func unlockWhiteBalanceAfterCapture() {
+        guard let device = videoInput?.device,
+              device.whiteBalanceMode == .locked,
+              device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) else { return }
+        do {
+            try device.lockForConfiguration()
+            device.whiteBalanceMode = .continuousAutoWhiteBalance
+            device.unlockForConfiguration()
+        } catch {
+        }
     }
 
     /// 递推等权平均：alpha = 1/(i+1)，仅在帧差检测判定静止后调用
@@ -1156,6 +1282,15 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         Task { @MainActor in
             let requestID = photo.resolvedSettings.uniqueID
             guard var pending = self.pendingSettings[requestID] else { return }
+            // v0.11.23：拍照瞬间把白平衡增益冻结了一拍（见 lockWhiteBalanceForCapture）。
+            // 在这里立刻读出对应色温，然后马上解锁恢复自动——不要拖到渲染结束，
+            // 否则取景会在整个「虚化处理中…」期间卡在拍照瞬间的色温上，观感像白平衡坏了。
+            // 读数必须在解锁之前，锁定期内的增益才与这张照片严格对应。
+            let captureKelvin: Float = {
+                guard let dev = self.videoInput?.device else { return 0 }
+                return PortraitRenderer.currentKelvin(from: dev)
+            }()
+            self.unlockWhiteBalanceAfterCapture()
             if let error = error {
                 self.pendingSettings.removeValue(forKey: requestID)
                 self.restoreAutoExposureIfNeeded()
@@ -1208,9 +1343,18 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             // 面板里的「背景虚化：关/轻/中/强」成为唯一开关，对所有场景一视同仁。
             let wantsBlur = self.portraitBlur != .off
             let wantsBeauty = self.beautyStrength > 0.01
-            if wantsBlur || wantsBeauty {
+            // v0.11.23：色温校正也是独立诉求，不能挂在虚化/美颜之下。
+            // 双摄设备硬件层锁不了色温（customWB=false），若用户关掉虚化和美颜
+            // 就完全拿不到预设色温——那是功能缺失，不是优化。
+            let wantsWB: Bool = {
+                guard let p = self.activePreset, p.wbKelvin.mode == "manual",
+                      let v = p.wbKelvin.value else { return false }
+                return v > 1000
+            }()
+            if wantsBlur || wantsBeauty || wantsWB {
                 self.isPortraitRendering = true
-                self.statusText = wantsBlur ? "虚化处理中…" : "美颜处理中…"
+                self.statusText = wantsBlur ? "虚化处理中…"
+                    : (wantsBeauty ? "美颜处理中…" : "色温校正中…")
                 let blur = self.portraitBlur
                 let beauty = self.beautyStrength
                 let aspect = self.aspectRatio
@@ -1220,6 +1364,18 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 // v0.11.16：把用户点按的位置带进成片渲染（此前完全没传，
                 // 所以「我点的地方清晰」在出片上不可能成立）。
                 let tapPoint = self.tappedFocusPoint
+                // v0.11.23：软件层色温校正。双摄虚拟设备硬件层不支持指定色温
+                // （实测 isLockingWhiteBalanceWithCustomDeviceGainsSupported = false），
+                // 但色温是通道增益的数学运算，可以放到出片阶段补上。
+                // 目标色温来自预设的 wb_kelvin；当前色温从设备实时读，
+                // 让校正量自动跟随自动白平衡的漂移。
+                let targetK: Float = {
+                    guard let preset = self.activePreset,
+                          preset.wbKelvin.mode == "manual",
+                          let v = preset.wbKelvin.value else { return 0 }
+                    return Float(v)
+                }()
+                let currentK = captureKelvin
                 DispatchQueue.global(qos: .userInitiated).async {
                     // 有深度图才估距离；没有就记 0，渲染侧会按 1.5m 兜底（仅影响旧回退路径）
                     let focus = depth.map {
@@ -1230,7 +1386,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                                                                   portraitMatte: matte,
                                                                   focusDistance: focus,
                                                                   focusPoint: tapPoint,
-                                                                  blur: blur, beautyStrength: beauty)
+                                                                  blur: blur, beautyStrength: beauty,
+                                                                  targetKelvin: targetK,
+                                                                  currentKelvin: currentK)
                     let cropped = CameraService.cropImage(outcome.image, aspect: aspect,
                                                           isLandscape: isLandscape)
                     let out = cropped.jpegData(compressionQuality: 0.96) ?? data
@@ -1312,6 +1470,11 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                         // 实例分割与全体人分割都没交结果，用显著性兜底出的 mask。
                         // 如实说明，避免用户以为精准分割成功。
                         self.statusText = "已保存（智能估计主体，其余虚化）"
+                    } else if outcome.path == "depth+seg" {
+                        // v0.11.23：双摄深度 + 语义分割边界修正，这是最理想的一条。
+                        self.statusText = "已保存（真实景深虚化，主体边界已修正）"
+                    } else if outcome.path == "depth" {
+                        self.statusText = "已保存（真实景深虚化）"
                     } else {
                         self.statusText = "已保存（\(outcome.path)）"
                     }
@@ -1327,6 +1490,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                     rec.segCoverage = Float(outcome.coverage)
                     rec.segTapCoverage = Float(outcome.tapCoverage)
                     rec.segSource = outcome.segmentSource.isEmpty ? "-" : outcome.segmentSource
+                    // v0.11.23：记录色温校正实际生效的两端值。
+                    rec.wbTargetKelvin = outcome.wbTargetKelvin
+                    rec.wbCurrentKelvin = outcome.wbCurrentKelvin
                     self.lastCapturedRecord = rec
                     self.lastCapturedImage = UIImage(data: data)
                 } else {

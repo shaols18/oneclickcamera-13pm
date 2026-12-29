@@ -54,6 +54,11 @@ struct PortraitRenderOutcome {
     var coverage: Double = 0
     var tapCoverage: Double = 0
     var segmentSource: String = ""
+    /// v0.11.23 诊断：色温校正实际用的目标值 / 参考值。
+    /// 记录**实际生效**的值而不是调用方传进来的值：目标色温不合法时函数会原样返回，
+    /// 若照抄入参，CSV 会写着「已校色 3200K」而画面根本没变，反而误导排查。
+    var wbTargetKelvin: Float = -1
+    var wbCurrentKelvin: Float = -1
 }
 
 enum PortraitRenderer {
@@ -177,7 +182,9 @@ enum PortraitRenderer {
                                focusDistance: Float,
                                focusPoint: CGPoint? = nil,
                                blur: PortraitBlurLevel,
-                               beautyStrength: Double) -> PortraitRenderOutcome {
+                               beautyStrength: Double,
+                               targetKelvin: Float = 0,
+                               currentKelvin: Float = 0) -> PortraitRenderOutcome {
         guard blur != .off || beautyStrength > 0.01,
               let cgImage = source.cgImage else {
             return PortraitRenderOutcome(image: source, path: "none", focusDistance: focusDistance)
@@ -190,7 +197,24 @@ enum PortraitRenderer {
         // 否则标定 CSV 里记 0 无法判断当时到底按什么距离算的。
         let effectiveFocus = focusDistance > 0.05 ? focusDistance : 1.5
         let rawCI = CIImage(image: source) ?? CIImage(cgImage: cgImage)
-        let baseCI = rawCI.oriented(cgOrientation)
+        let orientedCI = rawCI.oriented(cgOrientation)
+        // v0.11.23：软件层色温校正放在虚化之前。
+        // 顺序很重要：先校色再模糊，模糊处理的才是最终颜色，
+        // 否则色温变化会让已经糊好的背景边缘重新出现色差。
+        // 单颗广角硬件层已做过色温时，这里 current≈target，几乎不产生变换。
+        let baseCI: CIImage
+        var wbUsedTarget: Float = -1
+        var wbUsedCurrent: Float = -1
+        if targetKelvin > 1000 {
+            let (img, usedCurrent) = applySoftwareWhiteBalance(orientedCI,
+                                                               currentKelvin: currentKelvin,
+                                                               targetKelvin: targetKelvin)
+            baseCI = img
+            wbUsedTarget = targetKelvin
+            wbUsedCurrent = usedCurrent
+        } else {
+            baseCI = orientedCI
+        }
         let extent = baseCI.extent
         let faces = detectFaces(in: baseCI)
         var result = baseCI
@@ -201,39 +225,69 @@ enum PortraitRenderer {
         var segTapCoverage: Double = 0
         var segSource = ""
 
-        // 1. 背景虚化：语义分割优先，matte / 深度依次回退
+        // 1. 背景虚化
+        //
+        // v0.11.23：改为「深度优先 + 分割修正」，与 iPhone 的做法同构。
+        //
+        // 旧逻辑是「语义分割 → matte → 深度」三级互斥回退，问题在于：
+        //  · 单颗广角没有深度图，分割只能二值切一刀，没有纵深感；
+        //  · 一旦切到双摄拿到深度图，旧逻辑又会因为分割**先**返回而
+        //    根本用不上深度图（分割优先命中，深度是第三级）。
+        //
+        // 现在的顺序：
+        //  · 有深度图 → 用深度算纵深带状 mask（近处清晰、远处渐糊），
+        //    再用语义分割做**边界收紧**（把主体外的深度带压回虚化）；
+        //  · 没深度图 → 退回纯分割（老路径，保证单颗广角仍可用）。
         if blur != .off {
             let facePoint = largestFaceCenter(in: faces)
             let chosenPoint = focusPoint ?? facePoint ?? CGPoint(x: 0.5, y: 0.5)
             var mask: CIImage?
 
-            if let seg = SubjectSegmenter.segment(baseCI, tapPoint: focusPoint) {
-                pathUsed = seg.path
-                subjectCount = seg.subjectCount
-                tappedSubject = seg.tappedSubject
-                segCoverage = seg.coverage
-                segTapCoverage = seg.tapCoverage
-                segSource = seg.source
-                // 分割输出 255 = 保留（主体），而 CIBlendWithMask 要「白 = 用模糊图」，
-                // 所以必须反转：主体变黑 → 保清晰，背景变白 → 虚化。
-                mask = invertedMask(from: seg.mask,
-                                    orientation: cgOrientation,
-                                    targetSize: extent.size)
-            } else if let matte = portraitMatte,
+            // 语义分割结果先算出来：无论走深度还是纯分割都要用（做边界修正）
+            var segMaskForEdge: CIImage?
+            var seg: SubjectSegmenter.Result?
+            if let s = SubjectSegmenter.segment(baseCI, tapPoint: focusPoint) {
+                seg = s
+                subjectCount = s.subjectCount
+                tappedSubject = s.tappedSubject
+                segCoverage = s.coverage
+                segTapCoverage = s.tapCoverage
+                segSource = s.source
+                // 分割输出 255 = 保留（主体），反转后才是「白 = 虚化」。
+                segMaskForEdge = invertedMask(from: s.mask,
+                                              orientation: cgOrientation,
+                                              targetSize: extent.size)
+            }
+
+            if let depth = depthData {
+                // 有真深度：以深度为主。这条路只有在双摄/三摄虚拟设备上才会进。
+                let depthMask = makeDepthMask(depthData: depth,
+                                              focusDistance: effectiveFocus,
+                                              focusPoint: chosenPoint,
+                                              orientation: source.imageOrientation,
+                                              targetSize: extent.size)
+                if let dm = depthMask {
+                    if let sm = segMaskForEdge {
+                        // 两者相乘：既要「在主体之外的深度范围」又要「不是主体」。
+                        // 这样主体边缘由分割收紧，纵深由深度决定，各取所长。
+                        mask = multiplyMask(dm, sm)
+                        pathUsed = "depth+seg"
+                    } else {
+                        mask = dm
+                        pathUsed = "depth"
+                    }
+                }
+            }
+
+            if mask == nil, let sm = segMaskForEdge, let s = seg {
+                // 无深度（单颗广角）或深度算失败：退回纯语义分割。
+                mask = sm
+                pathUsed = s.path
+            } else if mask == nil, let matte = portraitMatte,
                       let matteMask = backgroundMask(from: matte, orientation: cgOrientation,
                                                      targetSize: extent.size) {
                 mask = matteMask
                 pathUsed = "matte"
-            } else if let depth = depthData {
-                // 第三级回退：真拿到深度图时仍可用（本机 1x 单颗广角拿不到，
-                // 但换成双/三摄虚拟设备时这条路有效）。pathUsed 保持 "none"
-                // 表示这一级也没成，调用方会按「未取到可用分割结果」提示。
-                mask = makeDepthMask(depthData: depth,
-                                     focusDistance: effectiveFocus,
-                                     focusPoint: chosenPoint,
-                                     orientation: source.imageOrientation,
-                                     targetSize: extent.size)
-                pathUsed = mask == nil ? "none" : "depth"
             }
 
             // v0.11.18：判断依据从 `tappedSubject` 改为 `path != "miss"`。
@@ -248,7 +302,10 @@ enum PortraitRenderer {
                 let blurred = baseCI.clampedToExtent()
                     .applyingFilter("CIGaussianBlur", parameters: ["inputRadius": radius])
                     .cropped(to: extent)
-                let softMask = mask.applyingFilter("CIGaussianBlur", parameters: ["inputRadius": 2.5])
+                // v0.11.23：羽化半径从 2.5 提到 4.0。
+                // 实测（09:48 那张杯子）上部残留 lapvar 44~522，说明边界漏细节。
+                // 加宽羽化让「清晰 → 虚化」的过渡更连续，观感接近光学的渐变。
+                let softMask = mask.applyingFilter("CIGaussianBlur", parameters: ["inputRadius": 4.0])
                 result = CIFilter(name: "CIBlendWithMask", parameters: [
                     "inputImage": blurred,
                     "inputBackgroundImage": baseCI,
@@ -265,7 +322,9 @@ enum PortraitRenderer {
 
         guard let outCG = ciContext.createCGImage(result, from: extent) else {
             return PortraitRenderOutcome(image: source, path: "none",
-                                         focusDistance: effectiveFocus)
+                                         focusDistance: effectiveFocus,
+                                         wbTargetKelvin: wbUsedTarget,
+                                         wbCurrentKelvin: wbUsedCurrent)
         }
         let out = UIImage(cgImage: outCG, scale: source.scale, orientation: .up)
         return PortraitRenderOutcome(image: out, path: pathUsed,
@@ -274,7 +333,9 @@ enum PortraitRenderer {
                                      tappedSubject: tappedSubject,
                                      coverage: segCoverage,
                                      tapCoverage: segTapCoverage,
-                                     segmentSource: segSource)
+                                     segmentSource: segSource,
+                                     wbTargetKelvin: wbUsedTarget,
+                                     wbCurrentKelvin: wbUsedCurrent)
     }
 
     /// 读取 matte 在指定显示点（左上原点归一化）附近的前景占比（0 = 纯背景，1 = 纯人物）。
@@ -473,6 +534,88 @@ enum PortraitRenderer {
     }
 
     /// 把任意 CIImage 对齐到目标尺寸与原点（0,0）
+    /// 两张 mask 逐像素相乘（都是「白 = 虚化」语义）。
+    ///
+    /// 用于把「深度决定的虚化范围」和「分割决定的主体外区域」取交集：
+    /// 结果只在**既不属于主体、又处在非焦点景深**的地方虚化。
+    /// 这样主体边界由分割收紧（深度图边缘模糊，会产生光晕），
+    /// 纵深层次由深度给出（分割完全给不了）。iPhone 人像正是这么做的。
+    private static func multiplyMask(_ a: CIImage, _ b: CIImage) -> CIImage {
+        let e = a.extent
+        let bb = b.extent
+        // 尺寸不一致时先把 b 拉到 a 的尺寸再乘，否则乘积只覆盖重叠区，
+        // 边缘会出现一条未处理的硬边。
+        //
+        // 注意：缩放必须以原点为基准。mask 图的 extent 不一定从 (0,0) 起
+        // （CIGaussianBlur 会向外扩张 extent），直接 scale 会把平移量一起放大，
+        // 结果是两张 mask 错位——那比不做交集更糟。所以先归零再缩放。
+        let fitted: CIImage
+        if abs(bb.width - e.width) > 0.5 || abs(bb.height - e.height) > 0.5 {
+            let sx = e.width / max(bb.width, 1)
+            let sy = e.height / max(bb.height, 1)
+            fitted = b
+                .transformed(by: CGAffineTransform(translationX: -bb.origin.x,
+                                                   y: -bb.origin.y))
+                .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+        } else {
+            fitted = b
+        }
+        return a.applyingFilter("CIMultiplyBlendMode", parameters: [
+            "inputBackgroundImage": fitted
+        ]).cropped(to: e)
+    }
+
+    /// 软件层色温校正（v0.11.23）。
+    ///
+    /// 为什么需要：实测 `builtInDualCamera` / `builtInDualWideCamera` 的
+    /// `isLockingWhiteBalanceWithCustomDeviceGainsSupported = false`，
+    /// 硬件层无法指定精确色温。但色温本质是通道增益的数学运算，
+    /// 完全可以放到出片阶段用 `CITemperatureAndTint` 做。
+    ///
+    /// 做法：先拿到相机当前实际白平衡（`deviceWhiteBalanceGains` 换算成色温），
+    /// 把它作为 `inputNeutral`（"当前看起来是中性的色温"），
+    /// 目标色温作为 `inputTargetNeutral`（"我想让它看起来是中性的色温"）。
+    /// 这样无论自动白平衡漂到哪里，输出都会收敛到预设值。
+    ///
+    /// - Returns: 校色后的图，以及实际用作「当前色温」的参考值
+    ///   （调用方传入未知色温时这里会替换成 5500K，CSV 需要记真实值）。
+    @discardableResult
+    static func applySoftwareWhiteBalance(_ image: CIImage,
+                                          currentKelvin: Float,
+                                          targetKelvin: Float) -> (CIImage, Float) {
+        guard targetKelvin > 1000, targetKelvin < 20000 else { return (image, -1) }
+        // 当前色温未知时，以 5500K（日光）为中性参考做相对校正。
+        // 不追求绝对准确，至少保证「预设之间色温有可辨差异」。
+        let neutral = (currentKelvin > 1000 && currentKelvin < 20000) ? currentKelvin : 5500
+        guard abs(neutral - targetKelvin) > 30 else { return (image, neutral) }
+        let f = CIFilter(name: "CITemperatureAndTint", parameters: [
+            "inputImage": image,
+            // inputNeutral / inputTargetNeutral 是 CIVector(x: 色温, y: 色调)
+            "inputNeutral": CIVector(x: CGFloat(neutral), y: 0),
+            "inputTargetNeutral": CIVector(x: CGFloat(targetKelvin), y: 0)
+        ])
+        return (f?.outputImage ?? image, neutral)
+    }
+
+    /// 把相机的白平衡增益换算成近似色温，供软件色温校正当参考。
+    ///
+    /// 必须做区间钳制：`temperatureAndTintValues(for:)` 对超出
+    /// 1...maxWhiteBalanceGain 的增益会抛 Objective-C 异常（不是返回错误），
+    /// 一旦抛就是闪退。双摄虚拟设备上白平衡处于 continuousAuto 模式，
+    /// 增益由系统随时改写，无法假设它一定合法，所以自己先夹一遍。
+    static func currentKelvin(from device: AVCaptureDevice) -> Float {
+        let maxGain = max(device.maxWhiteBalanceGain, 1)
+        var g = device.deviceWhiteBalanceGains
+        g.redGain = min(max(g.redGain, 1), maxGain)
+        g.greenGain = min(max(g.greenGain, 1), maxGain)
+        g.blueGain = min(max(g.blueGain, 1), maxGain)
+        let tt = device.temperatureAndTintValues(for: g)
+        // 换算结果偶尔会落在物理区间外（增益极端时），超出就当未知处理，
+        // 让 applySoftwareWhiteBalance 退回 5500K 中性参考，不至于画出鬼色。
+        guard tt.temperature > 1000, tt.temperature < 20000 else { return 0 }
+        return tt.temperature
+    }
+
     private static func fitToExtent(_ image: CIImage, targetSize: CGSize) -> CIImage {
         let e = image.extent
         guard e.width > 0, e.height > 0 else { return image }
