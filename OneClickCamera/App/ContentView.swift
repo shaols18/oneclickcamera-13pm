@@ -731,8 +731,13 @@ struct ContentView: View {
     @State private var pinchBaseZoom: CGFloat = 1.0
     @State private var zoomHUD: CGFloat?
     @State private var zoomHideItem: DispatchWorkItem?
-    /// 拍完自动打开相册（默认关：连拍/多张连拍时跳转会被打断）
+    /// 拍完自动打开预览（v0.12.1：改为打开 App 内成片预览，不再跳出 App 去相册首页）
     @State private var autoOpenPhotos = false
+    /// App 内成片预览（v0.12.1）。
+    /// 用户点名要求：「每次拍完照，点击左下角照片进入相册而非本张照片」。
+    /// iOS 没有公开接口能跳到相册里的某一张（`photos-redirect://` 只能开首页），
+    /// 所以正确做法是根本不跳出去 —— 在 App 内直接看这张。
+    @State private var showCapturePreview = false
     @State private var toastText: String?
     @State private var toastItem: DispatchWorkItem?
 
@@ -912,7 +917,16 @@ struct ContentView: View {
                 }
 
                 controlLayer(viewSize: viewSize)
+
+                // v0.12.1：App 内成片预览。盖在控件之上、独立于旋转链路，
+                // 所以横竖拍都不受影响，也不会把相机停掉。
+                if showCapturePreview {
+                    capturePreviewLayer(viewSize: viewSize)
+                        .transition(.opacity)
+                        .zIndex(10)
+                }
             }
+            .animation(.easeOut(duration: 0.18), value: showCapturePreview)
             .onAppear {
                 rotationBridge.camera = camera
                 rotationBridge.start()
@@ -956,9 +970,10 @@ struct ContentView: View {
             lastRating = nil
             shotCount += 1
             // 照片已写入系统相册（见 CameraService.saveToPhotos）。
-            // 这里只在用户开启时自动跳过去，且连拍期间不跳——否则每张都打断连拍。
+            // v0.12.1：改成打开 App 内预览，不再跳出 App（跳到相册只会停在首页，看不到这张）。
+            // 连拍期间仍然不弹——否则每张都打断连拍。
             if autoOpenPhotos && !camera.isBursting {
-                openPhotos()
+                showCapturePreview = true
             }
         }
         .onReceive(camera.$statusText) { text in
@@ -980,7 +995,7 @@ struct ContentView: View {
     // MARK: - 横竖屏共用控件
 
     private func thumbnailButton(size: CGFloat) -> some View {
-        Button { openPhotos() } label: {
+        Button { showCapturePreview = true } label: {
             ZStack {
                 RoundedRectangle(cornerRadius: size * 0.18)
                     .fill(Color.white.opacity(0.18))
@@ -999,7 +1014,115 @@ struct ContentView: View {
                 }
             }
         }
-        .accessibilityLabel("打开相册")
+        // 没有成片时按钮不可用，避免点开一个空白页
+        .disabled(camera.lastCapturedImage == nil)
+        .accessibilityLabel("查看刚拍的照片")
+    }
+
+    // MARK: - 成片预览（v0.12.1）
+
+    /// 全屏看刚拍的这一张。左上关闭，底部两个动作：
+    /// 「保存到相册」与「删除」——对应你说的「需要的话可以保存至手机相册，不需要的可以删除」。
+    private func capturePreviewLayer(viewSize: CGSize) -> some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+                // 点空白处直接收起，和系统相机一致；按钮在更上层，不会误触
+                .onTapGesture { showCapturePreview = false }
+
+            if let img = camera.lastCapturedImage {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 72)
+                    .frame(width: viewSize.width, height: viewSize.height)
+            }
+
+            VStack {
+                HStack {
+                    Button {
+                        showCapturePreview = false
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 38, height: 38)
+                            .background(.black.opacity(0.5), in: Circle())
+                    }
+                    .accessibilityLabel("关闭预览")
+
+                    Spacer()
+
+                    // 参数回显：这是「标准化摄影」的意义所在 ——
+                    // 拍完能立刻确认这张是不是按预设锁死的 ISO/快门出的，
+                    // 不用回头翻 CSV。
+                    if let rec = camera.lastCapturedRecord {
+                        VStack(alignment: .trailing, spacing: 3) {
+                            Text(rec.presetName)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white)
+                            Text(String(format: "ISO %.0f · 1/%.0fs · %.0fK",
+                                        rec.actualISO,
+                                        rec.actualShutterSeconds > 0 ? 1 / rec.actualShutterSeconds : 0,
+                                        rec.actualWBKelvin))
+                                .font(.system(size: 11))
+                                .monospacedDigit()
+                                .foregroundStyle(.white.opacity(0.75))
+                            if rec.exposureLocked != 1 {
+                                Text("参数未锁死（相机自动决定）")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
+
+                Spacer()
+
+                HStack(spacing: 12) {
+                    Button {
+                        // 「需要的话可以保存至手机相册」：当前流程拍完已自动写入相册，
+                        // 若相册那份被删掉或在保存时失败，这里可以补存。
+                        camera.saveLastCaptureToPhotos { ok, _ in
+                            Task { @MainActor in
+                                flashToast(ok ? "已保存到系统相册" : "保存失败，请检查相册权限")
+                            }
+                        }
+                    } label: {
+                        Label("保存到相册", systemImage: "square.and.arrow.down")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+                            .background(.white.opacity(0.18), in: Capsule())
+                    }
+
+                    Button(role: .destructive) {
+                        // 「不需要的可以删除」：连系统相册那份一起删，
+                        // 否则 App 内删掉了、相册里还留着，等于没删干净。
+                        camera.discardLastCapture { _, msg in
+                            Task { @MainActor in
+                                showCapturePreview = false
+                                flashToast(msg)
+                            }
+                        }
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+                            .background(Color.red.opacity(0.82), in: Capsule())
+                    }
+                }
+                .padding(.bottom, 26)
+            }
+        }
     }
 
     /// 已停用（v0.11.2）：与底部场景切换胶囊功能重复，保留实现备将来扩展用。
@@ -1271,11 +1394,6 @@ struct ContentView: View {
 
 
 
-    private func openPhotos() {
-        guard let url = URL(string: "photos-redirect://") else { return }
-        UIApplication.shared.open(url)
-    }
-
     private func shortLensLabel(_ key: LensKey) -> String {
         switch key {
         case .ultrawide: return ".5"
@@ -1462,7 +1580,7 @@ struct ContentView: View {
 
                 Section("原生相机手感") {
                     Toggle("九宫格构图线", isOn: $showGrid)
-                    Toggle("拍完自动打开相册", isOn: $autoOpenPhotos)
+                    Toggle("拍完自动看片", isOn: $autoOpenPhotos)
                     Toggle("显示演唱会场景", isOn: $showOptional)
                     Toggle("音量键快门", isOn: $camera.volumeKeyShutter)
                     Text("音量键快门通过系统音量变化触发，静音模式或接入耳机时可能不响应。")

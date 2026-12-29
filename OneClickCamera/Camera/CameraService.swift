@@ -113,6 +113,14 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     @Published private(set) var lastApplied: AppliedExposure?
     @Published private(set) var lastCapturedRecord: CaptureRecord?
     @Published private(set) var lastCapturedImage: UIImage?
+    /// 本次成片在系统相册里的 `PHAsset.localIdentifier`（v0.12.1）。
+    /// 用户要求「不需要的可以删除」，而删除相册照片只能靠这个标识，
+    /// 它只能在保存那一刻从 `placeholderForCreatedAsset` 取到，事后反查不可靠。
+    @Published private(set) var lastCapturedAssetID: String?
+    /// 本次成片的原始 JPEG 字节（v0.12.1）。不发布给 UI，只用于「再保存一次」时
+    /// 避免把已解码的 UIImage 重新编码 —— 那样会掉一次画质，而用户做的是标准化摄影，
+    /// 画质是不该被顺手折损的东西。
+    private var lastCapturedData: Data?
 
     // 原生相机手感状态
     @Published private(set) var displayZoom: CGFloat = 1.0     // 等效倍率：0.5 / 1 / 3 起
@@ -1500,7 +1508,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             }
 
             let outData = self.applyAspect(finalData, isRaw: isProxy)
-            self.saveToPhotos(data: outData) { [weak self] success in
+            self.saveToPhotos(data: outData) { [weak self] success, assetID in
                 Task { @MainActor in
                     guard let self = self else { return }
                     if success {
@@ -1518,6 +1526,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                         rec.exposureLocked = self.lastExposureLocked ? 1 : 0
                         self.lastCapturedRecord = rec
                         self.lastCapturedImage = UIImage(data: finalData) ?? pending.images.last
+                        self.lastCapturedAssetID = assetID
+                        self.lastCapturedData = outData
                     } else {
                         self.statusText = "写入相册失败，请检查「添加到照片」权限"
                     }
@@ -1545,7 +1555,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                                             focusPoint: tappedFocusPoint ?? PortraitRenderer.preferredFocusPoint(in: rawImage))
         // v0.11.16：把本次实际渲染路径与点按位置写进标定 CSV，供事后复盘
         let tap = tappedFocusPoint
-        saveToPhotos(data: data) { [weak self] success in
+        saveToPhotos(data: data) { [weak self] success, assetID in
             Task { @MainActor in
                 guard let self = self else { return }
                 if success {
@@ -1594,6 +1604,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                     rec.exposureLocked = self.lastExposureLocked ? 1 : 0
                     self.lastCapturedRecord = rec
                     self.lastCapturedImage = UIImage(data: data)
+                    self.lastCapturedAssetID = assetID
+                    self.lastCapturedData = data
                 } else {
                     self.statusText = "写入相册失败，请检查「添加到照片」权限"
                 }
@@ -1634,11 +1646,19 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                         self.statusText = "人像渲染失败"
                         return
                     }
-                    self.saveToPhotos(data: data) { [weak self] ok in
+                    self.saveToPhotos(data: data) { [weak self] ok, assetID in
                         Task { @MainActor in
-                            self?.statusText = ok
-                                ? "已另存人像（虚化 \(blur.rawValue) · 美颜 \(Int(beauty * 100))%）"
-                                : "写入相册失败"
+                            guard let self = self else { return }
+                            if ok {
+                                self.statusText = "已另存人像（虚化 \(blur.rawValue) · 美颜 \(Int(beauty * 100))%）"
+                                // 另存的是一张新照片，缩略图与删除目标都指向这张新的，
+                                // 否则点缩略图看到的是旧图、删掉的也是旧图，会让人以为删除失效
+                                self.lastCapturedImage = UIImage(data: data)
+                                self.lastCapturedAssetID = assetID
+                                self.lastCapturedData = data
+                            } else {
+                                self.statusText = "写入相册失败"
+                            }
                         }
                     }
                 }
@@ -1646,19 +1666,91 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         }
     }
 
-    private func saveToPhotos(data: Data, completion: @escaping (Bool) -> Void) {
+    /// 保存到系统相册，并回报新照片的 asset 标识（v0.12.1）。
+    ///
+    /// 为什么要 identifier：用户要求「不需要的可以删除」，而删除相册里的照片
+    /// 必须用 `PHAsset.localIdentifier`。这个标识只能在创建时通过
+    /// `placeholderForCreatedAsset` 取到，事后靠时间戳反查既不可靠也慢。
+    /// 所以保存时顺手记下，删除时直接用。
+    private func saveToPhotos(data: Data, completion: @escaping (Bool, String?) -> Void) {
         PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+            guard status == .authorized || status == .limited else {
+                completion(false, nil)
+                return
+            }
+            var newID: String?
+            PHPhotoLibrary.shared().performChanges {
+                let req = PHAssetCreationRequest.forAsset()
+                req.addResource(with: .photo, data: data, options: nil)
+                newID = req.placeholderForCreatedAsset?.localIdentifier
+            } completionHandler: { ok, _ in
+                completion(ok, newID)
+            }
+        }
+    }
+
+    /// 从系统相册删除指定照片（用户明确要求「不需要的可以删除」）。
+    /// 删除需要读写权限，`.addOnly` 不够，所以要单独请求 `.readWrite`。
+    func deleteFromPhotos(localIdentifier: String,
+                          completion: @escaping (Bool) -> Void) {
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
             guard status == .authorized || status == .limited else {
                 completion(false)
                 return
             }
+            guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier],
+                                                  options: nil).firstObject else {
+                completion(false)
+                return
+            }
             PHPhotoLibrary.shared().performChanges {
-                let req = PHAssetCreationRequest.forAsset()
-                req.addResource(with: .photo, data: data, options: nil)
+                PHAssetChangeRequest.deleteAssets([asset] as NSArray)
             } completionHandler: { ok, _ in
                 completion(ok)
             }
         }
+    }
+
+    // MARK: - 缩略图预览动作（v0.12.1）
+
+    /// 丢弃当前这张：先删系统相册里对应的照片，再清空缩略图。
+    ///
+    /// 用户要的是「不需要的可以删除」。当前流程是拍完即写入相册，所以「删除」
+    /// 必须连带删系统相册那份，否则 App 内看不到、相册里却留着，等于没删干净。
+    /// 若拿不到 assetID（例如权限没给），仍然清空缩略图，只是如实告知相册那份删不掉。
+    func discardLastCapture(completion: @escaping (Bool, String) -> Void) {
+        let assetID = lastCapturedAssetID
+        clearLastCapture()
+        guard let id = assetID, !id.isEmpty else {
+            completion(false, "已从预览中移除；相册里没有可删的记录")
+            return
+        }
+        deleteFromPhotos(localIdentifier: id) { ok in
+            completion(ok, ok ? "已删除（含系统相册）" : "预览已清空，但相册删除失败")
+        }
+    }
+
+    /// 把当前这张补存到系统相册（用户要的「如果需要的话可以保存至手机相册」）。
+    /// 沿用原始 JPEG 字节，避免重新编码掉画质。
+    func saveLastCaptureToPhotos(completion: @escaping (Bool, String?) -> Void) {
+        guard let data = lastCapturedData else {
+            completion(false, nil)
+            return
+        }
+        saveToPhotos(data: data) { [weak self] ok, assetID in
+            if ok {
+                Task { @MainActor in self?.lastCapturedAssetID = assetID }
+            }
+            completion(ok, assetID)
+        }
+    }
+
+    /// 清空「上一张」的全部痕迹，让缩略图回到空态。
+    func clearLastCapture() {
+        lastCapturedImage = nil
+        lastCapturedAssetID = nil
+        lastCapturedData = nil
+        lastCapturedRecord = nil
     }
 
     // MARK: 音量键快门（KVO 监听系统输出音量变化；静音/耳机下可能不触发）
