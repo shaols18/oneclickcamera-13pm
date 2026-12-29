@@ -772,19 +772,33 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                 let targetISO = clampISO(sampledISO, preset: preset, caps: caps)
                 let targetShutter = clampShutter(preset.shutter.seconds ?? (1.0 / 200.0), caps: caps)
 
-                device.setExposureModeCustom(
-                    duration: cmTime(seconds: targetShutter),
-                    iso: targetISO,
-                    completionHandler: nil
-                )
-                lastApplied = AppliedExposure(
-                    iso: Double(targetISO),
-                    shutterSeconds: targetShutter,
-                    wbKelvin: preset.wbKelvin.value ?? 5500,
-                    evBias: Double(bias),
-                    quality: preset.usesSpeedQuality ? "speed" : "balanced"
-                )
-                warnings.append("曝光：自动测光采样 ISO \(Int(targetISO)) + 锁快门 \(preset.shutter.label ?? String(format: "1/%.0fs", 1/targetShutter))")
+                // v0.12.2：此处**必须**走 applyCustomExposureLocked，不能直接调
+                // setExposureModeCustom。切场景时参数越界同样是 objc 异常 + abort，
+                // 0.12.0 只守住了快门那一帧，这里是漏掉的第二个入口。
+                // 传 applyCustomExposureLocked 而不是 setCustomExposureSafely：
+                // 外层已经 lockForConfiguration，再锁一次会死锁（不可重入）。
+                if let failure = applyCustomExposureLocked(iso: Double(targetISO),
+                                                           seconds: targetShutter,
+                                                           device: device) {
+                    warnings.append(failure)
+                    // 锁不成时回报设备真实状态，不写假数据
+                    lastApplied = AppliedExposure(
+                        iso: Double(device.iso),
+                        shutterSeconds: CMTimeGetSeconds(device.exposureDuration),
+                        wbKelvin: preset.wbKelvin.value ?? 5500,
+                        evBias: Double(bias),
+                        quality: preset.usesSpeedQuality ? "speed" : "balanced"
+                    )
+                } else {
+                    lastApplied = AppliedExposure(
+                        iso: Double(targetISO),
+                        shutterSeconds: targetShutter,
+                        wbKelvin: preset.wbKelvin.value ?? 5500,
+                        evBias: Double(bias),
+                        quality: preset.usesSpeedQuality ? "speed" : "balanced"
+                    )
+                    warnings.append("曝光：自动测光采样 ISO \(Int(targetISO)) + 锁快门 \(preset.shutter.label ?? String(format: "1/%.0fs", 1/targetShutter))")
+                }
             } else {
                 if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
@@ -885,7 +899,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         CMTimeMakeWithSeconds(seconds, preferredTimescale: 1_000_000)
     }
 
-    /// 安全地设置自定义曝光（v0.12.0）。
+    /// 安全地写入自定义曝光，自己负责加锁（拍照那一帧、以及任何未持锁的调用点用这个）。
     ///
     /// 为什么必须包一层：`setExposureModeCustom(duration:iso:)` 对越界参数**不返回错误，
     /// 而是抛 Objective-C 异常**，Swift 的 try/catch 根本接不住，进程当场 abort。
@@ -897,15 +911,29 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     ///
     /// 之前只判断了「预设想不想锁」，没判断「这台设备能不能锁」、也没检查
     /// 「锁进去的值是否真的在设备允许范围内」。虚拟多摄设备完全不支持 .custom，
-    /// 于是每按一次快门必崩。
-    ///
-    /// 现在三道闸：
-    ///  1. 设备必须支持 .custom 模式，否则直接放弃（返回原因）；
-    ///  2. ISO 必须落在该 format 的真实 min/max 内；
-    ///  3. 快门必须落在该 format 的真实 min/max 内，且非 0/非 NaN。
+    /// 于是每按一次快门必崩。现在三道闸全在 `customExposureGuard` 里。
     @discardableResult
     private func setCustomExposureSafely(iso: Double, seconds: Double,
                                          device: AVCaptureDevice) -> String? {
+        guard let failure = customExposureGuard(iso: iso, seconds: seconds, device: device) else {
+            do {
+                try device.lockForConfiguration()
+                defer { device.unlockForConfiguration() }
+                return applyCustomExposureLocked(iso: iso, seconds: seconds, device: device)
+            } catch {
+                return "锁定曝光失败：\(error.localizedDescription)"
+            }
+        }
+        return failure
+    }
+
+    /// 三道闸：只做校验，不碰锁。返回失败原因；nil 表示参数可用。
+    ///
+    /// 为什么要跟加锁拆开：`applyPreset` 是在 `device.lockForConfiguration()` 的
+    /// do 块里执行的，而 `lockForConfiguration` **不可重入**——在里面再调一次
+    /// 会自己加锁的包装就会直接卡死。所以校验/写入必须能在「已持锁」状态下完成。
+    private func customExposureGuard(iso: Double, seconds: Double,
+                                     device: AVCaptureDevice) -> String? {
         guard device.isExposureModeSupported(.custom) else {
             return "该镜头不支持手动曝光，已用自动"
         }
@@ -913,8 +941,6 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         let isoLo = Double(fmt.minISO), isoHi = Double(fmt.maxISO)
         let shLo = CMTimeGetSeconds(fmt.minExposureDuration)
         let shHi = CMTimeGetSeconds(fmt.maxExposureDuration)
-
-        // 边界本身可能异常（个别 format 报 inf），先做可用性判断
         guard isoLo.isFinite, isoHi.isFinite, isoLo > 0, isoHi >= isoLo,
               shLo.isFinite, shHi.isFinite, shLo > 0, shHi >= shLo else {
             return "该镜头曝光范围读数异常，已用自动"
@@ -922,19 +948,25 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         guard seconds.isFinite, seconds > 0 else {
             return "目标快门无效，已用自动"
         }
+        return nil
+    }
 
-        let safeISO = Float(min(max(Float(iso), Float(isoLo)), Float(isoHi)))
-        let safeSeconds = min(max(seconds, shLo), shHi)
-
-        do {
-            try device.lockForConfiguration()
-            device.setExposureModeCustom(duration: cmTime(seconds: safeSeconds),
-                                         iso: safeISO, completionHandler: nil)
-            device.unlockForConfiguration()
-            return nil
-        } catch {
-            return "锁定曝光失败：\(error.localizedDescription)"
+    /// 在**已持有** `lockForConfiguration` 的前提下安全写入自定义曝光。
+    /// 返回失败原因；nil 表示已按钳制后的值成功写入。调用方不得再次加锁。
+    @discardableResult
+    private func applyCustomExposureLocked(iso: Double, seconds: Double,
+                                           device: AVCaptureDevice) -> String? {
+        if let failure = customExposureGuard(iso: iso, seconds: seconds, device: device) {
+            return failure
         }
+        let fmt = device.activeFormat
+        let safeISO = Float(min(max(Float(iso), Float(fmt.minISO)), Float(fmt.maxISO)))
+        let shLo = CMTimeGetSeconds(fmt.minExposureDuration)
+        let shHi = CMTimeGetSeconds(fmt.maxExposureDuration)
+        let safeSeconds = min(max(seconds, shLo), shHi)
+        device.setExposureModeCustom(duration: cmTime(seconds: safeSeconds),
+                                     iso: safeISO, completionHandler: nil)
+        return nil
     }
 
     // MARK: 拍摄
