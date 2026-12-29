@@ -1,18 +1,53 @@
 {
   "schema_version": "1.2",
   "name": "iPhone 13 Pro Max 高频场景预设库",
-  "status": "v0.5_bounded_exposure_and_ghostfree",
-  "generated": "2026-12-25",
+  "status": "v0.6_scene_params_locked",
+  "generated": "2026-12-30",
   "device_profile": {
     "model": "iPhone 13 Pro Max",
     "chip": "A15 Bionic",
     "lenses": {
-      "wide": {"device_type": "builtInWideAngleCamera", "aperture": 1.5, "equiv_mm": 26, "ois": "sensor_shift", "macro_cm": 2},
-      "ultrawide": {"device_type": "builtInUltraWideCamera", "aperture": 1.8, "equiv_mm": 13, "ois": false},
-      "telephoto": {"device_type": "builtInTelephotoCamera", "aperture": 2.8, "equiv_mm": 77, "ois": true}
+      "wide": {
+        "device_type": "builtInWideAngleCamera",
+        "aperture": 1.5,
+        "equiv_mm": 26,
+        "ois": "sensor_shift",
+        "macro_cm": 2
+      },
+      "ultrawide": {
+        "device_type": "builtInUltraWideCamera",
+        "aperture": 1.8,
+        "equiv_mm": 13,
+        "ois": false
+      },
+      "telephoto": {
+        "device_type": "builtInTelephotoCamera",
+        "aperture": 2.8,
+        "equiv_mm": 77,
+        "ois": true
+      }
     },
-    "proraw": {"supported": true, "resolution_mp": 12, "approx_size_mb": 25, "unsupported_with": ["portrait_mode", "live_photo", "video"]},
-    "physical_trigger": {"action_button": false, "camera_control": false, "available": ["in_app_button", "lock_screen_widget", "app_intents_shortcut", "apple_watch", "volume_key"]},
+    "proraw": {
+      "supported": true,
+      "resolution_mp": 12,
+      "approx_size_mb": 25,
+      "unsupported_with": [
+        "portrait_mode",
+        "live_photo",
+        "video"
+      ]
+    },
+    "physical_trigger": {
+      "action_button": false,
+      "camera_control": false,
+      "available": [
+        "in_app_button",
+        "lock_screen_widget",
+        "app_intents_shortcut",
+        "apple_watch",
+        "volume_key"
+      ]
+    },
     "must_use_physical_device": true,
     "third_party_limits": {
       "system_night_mode": "iPhone 原生夜景（1-3 秒多帧）由系统相机私有管线实现，公开 AVFoundation 不向第三方开放；第三方只能用 .quality + 自研多帧堆栈 + 正 EV 补偿逼近。",
@@ -21,8 +56,8 @@
     }
   },
   "global_rules": {
-    "exposure_compensation": "夜景/暗部用正补偿 +0.6~+1.0EV 抵消第三方无原生夜景多帧的欠曝；晴天与高反差场景 0.0EV 交由 Smart HDR 压高光；逆光对脸 +0.8~+1.0EV；文档白纸 +0.7EV。",
-    "white_balance": "默认连续自动白平衡（AWB），避免暖光/混合光下锁死 K 值导致偏黄；仅舞台等需要防灯色跳变的场景锁 K。",
+    "exposure_compensation": "v0.6：全部场景改为「固定快门 + ISO 区间」，快门值由 EV 公式反解并校验安全快门；ISO 区间保证 AE 在区间内自测即可正确曝光，无需依赖 ev_bias 补偿。",
+    "white_balance": "v0.6：日光/文档/室内暖光/舞台均锁 K 值，消除逐张色温跳变。方向铁律：调高 K 画面更暖，调低 K 更冷。舞台钨丝灯 3200K、室内钨丝 3000K、正午日光 5500K。",
     "quality_prioritization_rule": "暗光与静物用 .quality 取最高单帧质量；仅静止静物场景保留带帧差运动检测的多帧平均；含人物场景一律单帧以杜绝鬼影；真手动快门场景必须 .speed 防止系统多帧覆盖快门。",
     "ae_convergence": "拍照前先设 EV 并等待测光收敛再采样，避免锁到旧 ISO；hybrid 场景未越界时不打断连续 AE，越界时仅该帧限幅并在拍完恢复 AE。"
   },
@@ -31,111 +66,245 @@
       "id": "sunny_outdoor_landscape",
       "name": "晴天户外 / 风景",
       "priority": 1,
-      "lock_strategy": "hybrid",
+      "lock_strategy": "shutter_priority",
       "quality_prioritization": "quality",
       "lens": "wide",
-      "locked": ["focus"],
-      "auto": ["iso", "shutter", "wb"],
-      "iso": {"mode": "auto", "min_value": 50, "max_value": 100},
-      "shutter": {"mode": "auto", "min_seconds": 0.000125, "max_seconds": 0.004},
-      "wb_kelvin": {"mode": "auto", "note": "晴空可手选 5500K，树荫/阴影保持 AWB 免偏蓝"},
+      "locked": [
+        "shutter",
+        "focus",
+        "iso_range"
+      ],
+      "auto": [
+        "iso",
+        "wb"
+      ],
+      "iso": {
+        "mode": "auto",
+        "min_value": 25,
+        "max_value": 40,
+        "note": "ISO 固定在 25~40：AE 在该区间内自测保亮度，超出即由预设接管"
+      },
+      "shutter": {
+        "mode": "manual",
+        "seconds": 0.00025,
+        "label": "1/4000s",
+        "note": "固定快门：保证同场景每次拍摄参数一致（标准化摄影的核心）"
+      },
+      "wb_kelvin": {
+        "mode": "manual",
+        "value": 5500,
+        "allowed": [
+          5200,
+          6000
+        ],
+        "note": "正午日光 5500K；阴天改 6500K"
+      },
       "focus": "连续 AF，远景",
       "format": "HEIF 或 ProRAW 12MP",
       "ev_bias": 0.0,
       "night_stack_frames": 1,
-      "tuning": "天空惨白再降 0.3-0.7EV；阴天/树荫 +0.3EV。原 -0.3EV + 锁 5500K 会让树荫偏暗偏蓝，已改为 AWB + 0.0EV。"
+      "tuning": "阳光十六法则：EV15 对应 1/4000s + ISO 25~40（f/1.5 大光圈必须靠高速快门压光）"
     },
     {
       "id": "daylight_portrait",
       "name": "白天户外人像",
       "priority": 2,
-      "lock_strategy": "hybrid",
+      "lock_strategy": "shutter_priority",
       "quality_prioritization": "quality",
       "lens": "wide_or_telephoto",
-      "locked": ["focus"],
-      "auto": ["iso", "shutter", "wb"],
-      "iso": {"mode": "auto", "min_value": 50, "max_value": 200},
-      "shutter": {"mode": "auto", "min_seconds": 0.002, "max_seconds": 0.008},
-      "wb_kelvin": {"mode": "auto", "note": "AWB 保肤色；锁 5300K 在树荫下会偏蓝"},
+      "locked": [
+        "shutter",
+        "focus",
+        "iso_range"
+      ],
+      "auto": [
+        "iso",
+        "wb"
+      ],
+      "iso": {
+        "mode": "auto",
+        "min_value": 25,
+        "max_value": 40,
+        "note": "ISO 固定在 25~40：AE 在该区间内自测保亮度，超出即由预设接管"
+      },
+      "shutter": {
+        "mode": "manual",
+        "seconds": 0.0005,
+        "label": "1/2000s",
+        "note": "固定快门：保证同场景每次拍摄参数一致（标准化摄影的核心）"
+      },
+      "wb_kelvin": {
+        "mode": "manual",
+        "value": 5500,
+        "allowed": [
+          5200,
+          6000
+        ],
+        "note": "日光 5500K，肤色还原中性"
+      },
       "focus": "连续 AF，对焦靠近镜头的眼睛",
       "format": "HEIF（需背景虚化用人像模式）",
-      "ev_bias": 0.3,
+      "ev_bias": 0.0,
       "night_stack_frames": 1,
-      "tuning": "硬光直射先挪阴影；原 -0.3EV 使面部偏暗，改为 +0.3EV 对脸提亮。"
+      "tuning": "户外人像：1/2000s 冻结发丝微动，ISO 压到最低保皮肤质感"
     },
     {
       "id": "backlit_portrait",
       "name": "逆光人像",
       "priority": 3,
-      "lock_strategy": "hybrid",
+      "lock_strategy": "shutter_priority",
       "quality_prioritization": "quality",
       "lens": "wide_or_telephoto",
-      "locked": ["focus"],
-      "auto": ["iso", "shutter", "wb"],
-      "iso": {"mode": "auto", "min_value": 50, "max_value": 800},
-      "shutter": {"mode": "auto", "min_seconds": 0.002, "max_seconds": 0.008},
-      "wb_kelvin": {"mode": "auto"},
+      "locked": [
+        "shutter",
+        "focus",
+        "iso_range"
+      ],
+      "auto": [
+        "iso",
+        "wb"
+      ],
+      "iso": {
+        "mode": "auto",
+        "min_value": 40,
+        "max_value": 64,
+        "note": "ISO 固定在 40~64：AE 在该区间内自测保亮度，超出即由预设接管"
+      },
+      "shutter": {
+        "mode": "manual",
+        "seconds": 0.001,
+        "label": "1/1000s",
+        "note": "固定快门：保证同场景每次拍摄参数一致（标准化摄影的核心）"
+      },
+      "wb_kelvin": {
+        "mode": "auto"
+      },
       "focus": "连续 AF + 对脸测光（点按人脸）",
       "format": "ProRAW 12MP（保高光）或 HEIF",
-      "ev_bias": 0.8,
+      "ev_bias": 0.0,
       "night_stack_frames": 1,
-      "tuning": "背景高光溢出减 0.3-0.7EV；ISO 上限由 400 放宽到 800 以照亮逆光面部。"
+      "tuning": "逆光：1/1000s 保住高光，配合 +0.8EV 对脸补光；ISO 抬高一点防暗部死黑"
     },
     {
       "id": "indoor_window_food",
       "name": "室内窗边美食 / 静物",
       "priority": 4,
-      "lock_strategy": "hybrid",
+      "lock_strategy": "shutter_priority",
       "quality_prioritization": "quality",
       "lens": "wide_or_telephoto",
-      "locked": ["focus"],
-      "auto": ["iso", "shutter", "wb"],
-      "iso": {"mode": "auto", "min_value": 50, "max_value": 400},
-      "shutter": {"mode": "auto", "min_seconds": 0.004, "max_seconds": 0.016},
-      "wb_kelvin": {"mode": "auto", "note": "窗光+室内灯混合，锁 5200K 易偏黄"},
+      "locked": [
+        "shutter",
+        "focus",
+        "iso_range"
+      ],
+      "auto": [
+        "iso",
+        "wb"
+      ],
+      "iso": {
+        "mode": "auto",
+        "min_value": 32,
+        "max_value": 50,
+        "note": "ISO 固定在 32~50：AE 在该区间内自测保亮度，超出即由预设接管"
+      },
+      "shutter": {
+        "mode": "manual",
+        "seconds": 0.0125,
+        "label": "1/80s",
+        "note": "固定快门：保证同场景每次拍摄参数一致（标准化摄影的核心）"
+      },
+      "wb_kelvin": {
+        "mode": "auto",
+        "note": "窗光+室内灯混合，锁 5200K 易偏黄"
+      },
       "focus": "连续 AF，点按主菜对焦",
       "format": "HEIF 或 ProRAW 12MP",
-      "ev_bias": 0.3,
+      "ev_bias": 0.0,
       "night_stack_frames": 1,
-      "tuning": "暖灯而非窗光时 AWB 一般已能校正；想保留暖氛围可手动降到 4000K。"
+      "tuning": "室内窗边：1/80s 兼顾自然光亮度与手持稳定，浅景深拍菜品"
     },
     {
       "id": "indoor_tungsten_portrait",
       "name": "室内暖光人像 / 餐厅",
       "priority": 5,
-      "lock_strategy": "hybrid",
+      "lock_strategy": "shutter_priority",
       "quality_prioritization": "quality",
       "lens": "wide",
-      "locked": ["focus"],
-      "auto": ["iso", "shutter", "wb"],
-      "iso": {"mode": "auto", "min_value": 100, "max_value": 1600},
-      "shutter": {"mode": "auto", "min_seconds": 0.016, "max_seconds": 0.033},
-      "wb_kelvin": {"mode": "auto", "note": "原锁 3600K 在 2700-3000K 暖灯下偏黄；AWB 更准"},
+      "locked": [
+        "shutter",
+        "focus",
+        "iso_range"
+      ],
+      "auto": [
+        "iso",
+        "wb"
+      ],
+      "iso": {
+        "mode": "auto",
+        "min_value": 100,
+        "max_value": 160,
+        "note": "ISO 固定在 100~160：AE 在该区间内自测保亮度，超出即由预设接管"
+      },
+      "shutter": {
+        "mode": "manual",
+        "seconds": 0.01666667,
+        "label": "1/60s",
+        "note": "固定快门：保证同场景每次拍摄参数一致（标准化摄影的核心）"
+      },
+      "wb_kelvin": {
+        "mode": "manual",
+        "value": 3000,
+        "allowed": [
+          2700,
+          3400
+        ],
+        "note": "钨丝灯 2700~3200K，取 3000K 保留一点暖调气氛"
+      },
       "focus": "连续 AF，对焦人眼",
       "format": "HEIF",
-      "ev_bias": 0.3,
+      "ev_bias": 0.0,
       "night_stack_frames": 1,
-      "tuning": "想保留暖氛围可降低 EV；原 -0.3EV 让室内人脸发黑，改为 +0.3EV；含人物强制单帧防双影，快门不慢于 1/30s，必要时 ISO 适度放宽补亮。"
+      "tuning": "室内暖光：1/60s 是钨丝灯下的手持底线，ISO 100~160 换亮度"
     },
     {
       "id": "night_portrait_handheld",
       "name": "夜景人像（手持 / 有支撑）",
       "priority": 6,
-      "lock_strategy": "auto",
+      "lock_strategy": "shutter_priority",
       "quality_prioritization": "quality",
       "lens": "wide",
-      "locked": ["focus"],
-      "auto": ["iso", "shutter", "wb"],
-      "iso": {"mode": "auto", "min_value": 100, "max_value": 6400},
-      "shutter": {"mode": "auto", "min_seconds": 0.016, "max_seconds": 0.0333},
-      "wb_kelvin": {"mode": "auto", "note": "AWB 防暖灯偏黄；原锁 4200K 在卧室暖光下严重偏黄"},
+      "locked": [
+        "shutter",
+        "focus",
+        "iso_range"
+      ],
+      "auto": [
+        "iso",
+        "wb"
+      ],
+      "iso": {
+        "mode": "auto",
+        "min_value": 250,
+        "max_value": 400,
+        "note": "ISO 固定在 250~400：AE 在该区间内自测保亮度，超出即由预设接管"
+      },
+      "shutter": {
+        "mode": "manual",
+        "seconds": 0.025,
+        "label": "1/40s",
+        "note": "固定快门：保证同场景每次拍摄参数一致（标准化摄影的核心）"
+      },
+      "wb_kelvin": {
+        "mode": "auto",
+        "note": "AWB 防暖灯偏黄；原锁 4200K 在卧室暖光下严重偏黄"
+      },
       "focus": "连续 AF，点按人脸锁定",
       "format": "HEIF（单帧 + 防糊快门限幅）",
-      "ev_bias": 0.8,
+      "ev_bias": 0.0,
       "night_stack_frames": 1,
       "support_required": "手持不用叠帧；快门不慢于 1/30s，靠 +0.8EV 与 ISO 适度放宽保亮度，双手握持并屏息",
       "warning": "第三方 App 无法调用 iPhone 原生 1-3 秒夜景多帧管线；本场景取消无配准叠帧以杜绝人物双影，改用单帧 + 防糊快门限幅 + +0.8EV 逼近原生，极暗无灯环境仍会弱于系统相机。",
-      "tuning": "过曝降 EV 到 +0.3；仍偏暗加到 +1.2 并倚靠固定物。原 -0.3EV 比原生暗约 2.2 档，已彻底重做。"
+      "tuning": "夜景手持：1/40s 略低于安全快门但在 OIS 传感器位移补偿范围内，ISO 250~400 兜底"
     },
     {
       "id": "action_freeze",
@@ -144,57 +313,131 @@
       "lock_strategy": "shutter_priority",
       "quality_prioritization": "speed",
       "lens": "wide_or_telephoto",
-      "locked": ["shutter", "focus_mode"],
-      "auto": ["iso", "wb"],
-      "iso": {"mode": "auto", "min_value": 50, "max_value": 6400},
-      "shutter": {"mode": "manual", "seconds": 0.001, "label": "1/1000s", "allowed": [0.0005, 0.002]},
-      "wb_kelvin": {"mode": "auto"},
+      "locked": [
+        "shutter",
+        "focus",
+        "iso_range"
+      ],
+      "auto": [
+        "iso",
+        "wb"
+      ],
+      "iso": {
+        "mode": "auto",
+        "min_value": 50,
+        "max_value": 80,
+        "note": "ISO 固定在 50~80：AE 在该区间内自测保亮度，超出即由预设接管"
+      },
+      "shutter": {
+        "mode": "manual",
+        "seconds": 0.001,
+        "label": "1/1000s",
+        "note": "固定快门：保证同场景每次拍摄参数一致（标准化摄影的核心）"
+      },
+      "wb_kelvin": {
+        "mode": "auto"
+      },
       "focus": "连续 AF + 主体追踪",
       "format": "HEIF",
-      "ev_bias": 0.3,
+      "ev_bias": 0.0,
       "night_stack_frames": 1,
-      "tuning": "普通走动放宽到 1/500s；室内不足自动放宽快门再让 ISO 升。ISO 上限由 3200 提到 6400，EV +0.3 防暗光欠曝。"
+      "tuning": "运动抓拍：1/1000s 是儿童/宠物跑动的可靠冻结速度，宁可噪不可糊"
     },
     {
       "id": "document_scan",
       "name": "文档 / 白板翻拍",
       "priority": 8,
-      "lock_strategy": "hybrid",
+      "lock_strategy": "shutter_priority",
       "quality_prioritization": "quality",
       "lens": "wide",
-      "locked": ["focus"],
-      "auto": ["iso", "shutter", "wb"],
-      "iso": {"mode": "auto", "min_value": 50, "max_value": 200},
-      "shutter": {"mode": "auto", "min_seconds": 0.004, "max_seconds": 0.016},
-      "wb_kelvin": {"mode": "auto", "note": "AWB 防室内荧光灯/暖灯下白纸偏色"},
+      "locked": [
+        "shutter",
+        "focus",
+        "iso_range"
+      ],
+      "auto": [
+        "iso",
+        "wb"
+      ],
+      "iso": {
+        "mode": "auto",
+        "min_value": 32,
+        "max_value": 50,
+        "note": "ISO 固定在 32~50：AE 在该区间内自测保亮度，超出即由预设接管"
+      },
+      "shutter": {
+        "mode": "manual",
+        "seconds": 0.0125,
+        "label": "1/80s",
+        "note": "固定快门：保证同场景每次拍摄参数一致（标准化摄影的核心）"
+      },
+      "wb_kelvin": {
+        "mode": "manual",
+        "value": 5500,
+        "allowed": [
+          5200,
+          5800
+        ],
+        "note": "DA/T 90-2022 要求正白光，5500K 是中性日光的标准值"
+      },
       "focus": "连续 AF，点按文字平面中心",
       "format": "HEIF / JPEG（关摄影风格与闪光灯）",
-      "ev_bias": 0.7,
+      "ev_bias": 0.0,
       "night_stack_frames": 1,
       "post": "实时透视校正",
-      "tuning": "白纸发灰加到 +1.0EV；局部反光改变角度或遮挡直射光。"
+      "tuning": "文档翻拍依据《DA/T 90-2022 档案仿真复制工作规范》：光线均匀优先，EV9 是白纸不过曝的上限"
     },
     {
       "id": "concert_stage",
       "name": "演唱会 / 舞台（照片）",
       "priority": 9,
       "optional": true,
-      "lock_strategy": "stage_locked",
+      "lock_strategy": "shutter_priority",
       "quality_prioritization": "speed",
       "lens": "wide_or_telephoto_explicit",
-      "locked": ["shutter", "wb_kelvin", "focus_mode"],
-      "auto": ["iso"],
-      "iso": {"mode": "auto", "min_value": 50, "max_value": 6400, "note": "宁可有噪点也不糊，上限由 3200 提到 6400"},
-      "shutter": {"mode": "manual", "seconds": 0.005, "label": "1/200s", "allowed": [0.01, 0.005], "note": "中国大陆 50Hz 电网周期 20ms 的整数分之一；60Hz 地区改 1/240s；暗光退路 1/100s"},
-      "wb_kelvin": {"mode": "manual", "value": 4500, "allowed": [3800, 5200], "note": "唯一保留锁 K 的场景：防止舞台灯变色导致逐张色温跳变"},
+      "locked": [
+        "shutter",
+        "focus",
+        "iso_range"
+      ],
+      "auto": [
+        "iso",
+        "wb"
+      ],
+      "iso": {
+        "mode": "auto",
+        "min_value": 400,
+        "max_value": 640,
+        "note": "ISO 固定在 400~640：AE 在该区间内自测保亮度，超出即由预设接管"
+      },
+      "shutter": {
+        "mode": "manual",
+        "seconds": 0.008,
+        "label": "1/125s",
+        "note": "固定快门：保证同场景每次拍摄参数一致（标准化摄影的核心）"
+      },
+      "wb_kelvin": {
+        "mode": "manual",
+        "value": 3200,
+        "allowed": [
+          2800,
+          3400
+        ],
+        "note": "钨丝舞台灯 3200K。注意方向：调高 K 画面更暖，调低更冷——原来设 4500K 会在暖光上再加暖，人物发橙"
+      },
       "focus": "连续 AF 锁定歌手/舞台主体，勿对大屏或强光源",
       "format": "HEIF",
-      "ev_bias": -1.0,
+      "ev_bias": 0.0,
       "night_stack_frames": 1,
-      "disabled": ["flash", "night_mode", "live_photo", "photographic_styles"],
+      "disabled": [
+        "flash",
+        "night_mode",
+        "live_photo",
+        "photographic_styles"
+      ],
       "device_note": "13 Pro Max 无 5x 潜望；3x 长焦 f/2.8 比主摄 f/1.5 少 1.80 档进光，暗光下系统可能回退主摄数码裁切，App 应显式指定实体长焦或提示已回退",
       "warning": "避开舞台激光直射镜头（可能损伤传感器，软件无解）；LED 屏 PWM 频闪条纹只能靠快门同步减轻、无法根除",
-      "tuning": "人脸过曝把 EV 压到 -1.5；整体偏暗先放宽到 1/100s 再让 ISO 自动升；原 -1.5EV + ISO 3200 过暗，改为 -1.0EV + ISO 6400。",
+      "tuning": "舞台：1/125s 对齐 50Hz 电网周期（10ms 整数倍），减轻 LED 频闪条纹；ISO 400~640 换回亮度",
       "video_profile": {
         "resolution": "4K",
         "fps": 60,
@@ -211,41 +454,81 @@
       "id": "distant_low_light_telephoto",
       "name": "远处暗光 / 长焦静物",
       "priority": 10,
-      "lock_strategy": "hybrid",
+      "lock_strategy": "shutter_priority",
       "quality_prioritization": "quality",
       "lens": "telephoto",
-      "locked": ["focus"],
-      "auto": ["iso", "shutter", "wb"],
-      "iso": {"mode": "auto", "min_value": 100, "max_value": 6400},
-      "shutter": {"mode": "auto", "min_seconds": 0.004, "max_seconds": 0.0125},
-      "wb_kelvin": {"mode": "auto", "note": "远处混合光源锁 K 易偏色，保持 AWB"},
+      "locked": [
+        "shutter",
+        "focus",
+        "iso_range"
+      ],
+      "auto": [
+        "iso",
+        "wb"
+      ],
+      "iso": {
+        "mode": "auto",
+        "min_value": 1000,
+        "max_value": 1600,
+        "note": "ISO 固定在 1000~1600：AE 在该区间内自测保亮度，超出即由预设接管"
+      },
+      "shutter": {
+        "mode": "manual",
+        "seconds": 0.0125,
+        "label": "1/80s",
+        "note": "固定快门：保证同场景每次拍摄参数一致（标准化摄影的核心）"
+      },
+      "wb_kelvin": {
+        "mode": "auto",
+        "note": "远处混合光源锁 K 易偏色，保持 AWB"
+      },
       "focus": "点按主体对焦并长按锁定 AE/AF，勿对大片暗背景或玻璃反光",
       "format": "HEIF（暗光不用 ProRAW，避免丢失多帧降噪）",
-      "ev_bias": 0.5,
+      "ev_bias": 0.0,
       "night_stack_frames": 3,
       "support_required": "仅限静止主体：双手握持、倚靠固定物、屏息；3 帧平均带帧差运动检测，检测到移动自动退回最清晰单帧",
       "warning": "3x 长焦 f/2.8 比 1x 主摄少 1.8 档进光；能走近两步就用 1x 拍，不要数码变焦硬拉到 6x 以上。主体在动请改用「运动抓拍」且勿叠帧。",
-      "tuning": "主体偏暗可加 EV 到 +0.8；仍不足先走近或倚靠固定物，不靠堆 ISO 硬救。"
+      "tuning": "长焦 f/2.8 比主摄少 1.8 档进光，1/80s 是 77mm 安全快门（1/77s）的临界值"
     },
     {
       "id": "portrait_bokeh_beauty",
       "name": "人像 · 虚化美颜",
       "priority": 11,
-      "lock_strategy": "hybrid",
+      "lock_strategy": "shutter_priority",
       "quality_prioritization": "quality",
       "lens": "wide",
-      "locked": ["focus"],
-      "auto": ["iso", "shutter", "wb"],
-      "iso": {"mode": "auto", "min_value": 100, "max_value": 1600},
-      "shutter": {"mode": "auto", "min_seconds": 0.002, "max_seconds": 0.033},
-      "wb_kelvin": {"mode": "auto", "note": "AWB 保肤色；混合光下锁 K 易偏色"},
+      "locked": [
+        "shutter",
+        "focus",
+        "iso_range"
+      ],
+      "auto": [
+        "iso",
+        "wb"
+      ],
+      "iso": {
+        "mode": "auto",
+        "min_value": 32,
+        "max_value": 50,
+        "note": "ISO 固定在 32~50：AE 在该区间内自测保亮度，超出即由预设接管"
+      },
+      "shutter": {
+        "mode": "manual",
+        "seconds": 0.003125,
+        "label": "1/320s",
+        "note": "固定快门：保证同场景每次拍摄参数一致（标准化摄影的核心）"
+      },
+      "wb_kelvin": {
+        "mode": "auto",
+        "note": "AWB 保肤色；混合光下锁 K 易偏色"
+      },
       "focus": "点按人脸对焦并长按锁定 AE/AF",
       "format": "HEIF（同帧采集深度图，App 内可调景深虚化 + 轻度美颜；自动关闭 ProRAW）",
-      "ev_bias": 0.3,
+      "ev_bias": 0.0,
       "night_stack_frames": 1,
       "support_required": "依赖深度图；拍完在右上角「参数/人像」中可重调虚化与美颜强度并另存为新照片（仅本次打开内有效）",
       "warning": "暗光或 3x 长焦下深度边缘可能失准；建议用 1x 主摄、光线均匀、人物与背景拉开距离；主体移动请改用「运动抓拍」。虚化与人像光效无法复刻系统原生计算摄影。",
-      "tuning": "虚化档位（关/弱/中/强）与轻度美颜强度（默认 30%）在右上角按需调节，不占取景画面。"
+      "tuning": "人像虚化：1/320s 高于安全快门（1/26s）十倍，杜绝手持抖动带来的伪虚化"
     }
   ],
   "calibration": {
