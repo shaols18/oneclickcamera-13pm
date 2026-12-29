@@ -292,35 +292,40 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         session.beginConfiguration()
         session.sessionPreset = .photo
 
-        // v0.11.23：主摄改用双摄虚拟设备（builtInDualCamera），以换取真实深度图。
+        // v0.11.24：优先 builtInDualWideCamera，而不是 builtInDualCamera。
         //
-        // 为什么必须换：Apple 要求深度采集必须用 dual/triple 这类虚拟融合设备。
-        // 真机实测（DeviceCapabilityProbe，0.11.22）：
+        // Apple 要求深度采集必须用 dual/triple 虚拟融合设备。真机实测（0.11.22 探测）：
         //   builtInWideAngleCamera      depth=不支持  customWB=支持
         //   builtInDualCamera           depth=支持    customWB=不支持
         //   builtInDualWideCamera       depth=支持    customWB=不支持
-        //   builtInTripleCamera         depth=不支持  customWB=不支持（本机不可用）
-        // 所以想拿深度只能双摄；而失去的"精确色温"已由软件层
+        // 两者都能拿深度，但**组成镜头不同**，这决定了变焦能不能用：
+        //
+        //   builtInDualCamera     = 广角 + 长焦  → videoMinZoom = 1.0，没有超广角，
+        //                          点 0.5x 会被下限夹回 1.0，按钮按了画面不动；
+        //                          3x 走长焦 + 语义分割，深度边缘精度反而下降。
+        //   builtInDualWideCamera = 超广角 + 广角 → videoMinZoom 仍报 1.0，但 factor
+        //                          1.0 就是 0.5x，0.5/1/3 全档可用，且拍虚化用 1x
+        //                          （= factor 2.0）走的是纯广角，深度最准。
+        //
+        // 所以改成 DualWide 优先。失去的"精确色温"已由软件层
         // PortraitRenderer.applySoftwareWhiteBalance 补上，不再是障碍。
         //
-        // 双摄同时提供 0.5x/1x 两档，超广角不再需要单独切设备。
-        // 若某设备没有双摄（老机型），自动退回单颗广角，此时虚化退回纯语义分割，
-        // 功能不失效。
+        // 若设备没有双摄（老机型），退回单颗广角，此时虚化退回纯语义分割，功能不失效。
         let device: AVCaptureDevice
         let usingDual: Bool
-        // 双摄虚拟设备的 videoZoomFactor 是相对「最窄倍率的那个组成镜头」的。
-        //   builtInDualCamera     = 广角 + 长焦        → factor 1.0 就是 1.0x
-        //   builtInDualWideCamera = 超广角 + 广角      → factor 1.0 其实是 0.5x
-        // 两者基准不同，必须分开记，否则退回 dualWide 时读数会整整差一倍。
+        // 双摄虚拟设备的 videoZoomFactor 是相对「最宽的那个组成镜头」的。
+        //   builtInDualWideCamera = 超广角 + 广角  → factor 1.0 是 0.5x（基准 0.5）
+        //   builtInDualCamera     = 广角 + 长焦    → factor 1.0 是 1.0x（基准 1.0）
+        // 两者基准不同，必须分开记，否则倍率读数和换算会整整差一倍。
         var dualBaseZoom: CGFloat = 1.0
-        if let dual = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back) {
-            device = dual
-            usingDual = true
-            dualBaseZoom = 1.0
-        } else if let dualWide = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) {
+        if let dualWide = AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back) {
             device = dualWide
             usingDual = true
             dualBaseZoom = 0.5
+        } else if let dual = AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back) {
+            device = dual
+            usingDual = true
+            dualBaseZoom = 1.0
         } else if let wide = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) {
             device = wide
             usingDual = false
@@ -423,12 +428,17 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     private func internalZoomLimit(for key: LensKey, device: AVCaptureDevice) -> CGFloat {
         let hwMax = CGFloat(device.maxAvailableVideoZoomFactor)
         let hwMin = CGFloat(device.minAvailableVideoZoomFactor)
-        // v0.11.23：双摄虚拟设备的切换点由系统管理，且它自带 0.5x/1x 两档光学。
-        // 这里按「等效倍率」给上限：放宽到 3x，让预设里的 3x 仍可用
-        // （超出光学的部分由系统做数码变焦）。若不特殊处理，会被 activeLens
-        // 恒为 .wide 的 2.0 上限卡住，3x 预设直接失效。
+        // v0.11.24：双摄上限必须按「等效倍率反算成 factor」，不能直接乘基准。
+        //
+        // 这里的返回值是 videoZoomFactor 的上限，而 setZoomInternal 传进来的是
+        // 已经除过基准的 rawFactor，两端必须用同一套单位。
+        // 想要等效 3x：
+        //   DualWide（基准 0.5）→ 3.0 / 0.5 = 6.0
+        //   Dual    （基准 1.0）→ 3.0 / 1.0 = 3.0
+        // 上一版写成 `3.0 * dualBaseZoom`（DualWide 得 1.5），会把 3x 预设
+        // 静默夹成 0.75x —— 那正是「变焦点了没反应」的另一个来源。
         if isUsingDualCamera {
-            return min(max(3.0 * dualBaseZoom, hwMin), hwMax)
+            return min(max(3.0 / max(dualBaseZoom, 0.01), hwMin), hwMax)
         }
         let softMax: CGFloat
         switch key {
@@ -440,7 +450,17 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     }
 
     private func setZoomInternal(_ factor: CGFloat, device: AVCaptureDevice) {
-        let lo = CGFloat(device.minAvailableVideoZoomFactor)
+        // v0.11.24：双摄的下限按 dualBaseZoom 归一，而不是直接用
+        // minAvailableVideoZoomFactor。
+        //
+        // 实测：builtInDualWideCamera 的 minAvailableVideoZoomFactor 报 1.0，
+        // 但它的 factor 1.0 实际就是超广角 0.5x。若照抄 1.0 当下限，
+        // 请求 0.5x（factor 1.0）本身没问题，但只要有人传更小的值就会被夹住，
+        // 且上下限单位不一致容易产生 off-by-2x 的错误。这里统一用基准归一：
+        //   DualWide 合法因子区间 = [1.0, 6.0]（0.5x ~ 3x）
+        //   Dual     合法因子区间 = [1.0, 3.0]（1x ~ 3x）
+        let hwLo = CGFloat(device.minAvailableVideoZoomFactor)
+        let lo = isUsingDualCamera ? max(hwLo, 1.0) : hwLo
         let hi = internalZoomLimit(for: activeLens, device: device)
         let clamped = min(max(factor, lo), max(lo, hi))
         do {
@@ -451,6 +471,16 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             statusText = "变焦设置失败：\(error.localizedDescription)"
         }
         zoomFactorDidChange(clamped, device: device)
+    }
+
+    /// 期望的「等效倍率」换算成该设备可直接赋值的 videoZoomFactor。
+    ///
+    /// 单摄时因子 1.0 = 该镜头原生档，换算由调用方按 0.5/1/3 基准处理；
+    /// 双摄时因子 1.0 = 最宽组件（DualWide 是超广角，Dual 是广角），
+    /// 所以等效倍率必须除以 dualBaseZoom。
+    private func deviceFactor(forDisplayZoom z: CGFloat) -> CGFloat {
+        if isUsingDualCamera { return z / max(dualBaseZoom, 0.01) }
+        return z
     }
 
     private func zoomFactorDidChange(_ rawFactor: CGFloat, device: AVCaptureDevice) {
@@ -470,6 +500,20 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         displayZoom = base * rawFactor
     }
 
+    /// 双摄虚拟设备当前**实际**在用的组成镜头（等效倍率意义上的描述）。
+    ///
+    /// 为什么需要：走双摄时 `activeLens` 恒为 `.wide`（我们不再 switchLens），
+    /// 但用户看到的视野可能是超广角、广角或数码裁切。CSV 的 lens 列若照抄
+    /// activeLens 会一律写 wide，事后无法判断「拍虚化那次到底是不是 1x 广角」——
+    /// 而深度精度强依赖这一点。这里按等效倍率与各组成镜头原生档的比值判断。
+    var effectiveLensDescription: String {
+        guard isUsingDualCamera else { return activeLens.rawValue }
+        let z = displayZoom
+        if z < 0.95 { return "ultrawide" }
+        if z < 2.2 { return "wide" }
+        return "wide-digital"   // 超过 2x 由系统在广角上做数码裁切
+    }
+
     /// 按"等效倍率"设置变焦；跨档时才拆装实体镜头，同镜头内只改 videoZoomFactor。
     func setDisplayZoom(_ target: CGFloat) {
         guard let device = videoInput?.device else { return }
@@ -486,8 +530,10 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         // 双摄的 videoZoomFactor 语义：元件基准见 dualBaseZoom。
         // 显示倍率 t 换算成 factor 要除以基准（t=1.0 → factor 1.0 或 2.0）。
         if isUsingDualCamera {
-            setZoomInternal(t / max(dualBaseZoom, 0.01), device: device)
-            statusText = String(format: "%.1fx（双摄·深度）", displayZoom)
+            setZoomInternal(deviceFactor(forDisplayZoom: t), device: device)
+            // 显示实际镜头而不只是"双摄"，否则用户无法判断 1x 是否真的落在广角上
+            // （深度精度依赖这一点）。数码裁切档单独标注，避免误以为还是光学。
+            statusText = String(format: "%.1fx（%@·深度）", displayZoom, effectiveLensDescription)
             return
         }
 
@@ -693,8 +739,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         if isUsingDualCamera {
             if respectPresetLens, let device = videoInput?.device {
                 // 预设要求的等效倍率（0.5 / 1 / 3）换算成双摄内部 videoZoomFactor
-                // 时同样要除以基准倍率，否则 dualWide 上会整体偏移一倍。
-                setZoomInternal(displayZoom / max(dualBaseZoom, 0.01), device: device)
+                // 时同样要除以基准倍率，统一走 deviceFactor，避免各处各写一套。
+                setZoomInternal(deviceFactor(forDisplayZoom: displayZoom), device: device)
             }
         } else if activeLens != wantedLens {
             if !switchLens(wantedLens, targetZoom: 1.0) {
@@ -1103,7 +1149,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             presetName: preset.name,
             deviceModel: UIDevice.current.model,
             iosVersion: UIDevice.current.systemVersion,
-            lens: activeLens.rawValue,
+            lens: effectiveLensDescription,
             actualISO: lastApplied?.iso ?? Double(videoInput?.device.iso ?? 0),
             actualShutterSeconds: lastApplied?.shutterSeconds ?? 0,
             actualWBKelvin: lastApplied?.wbKelvin ?? 0,
