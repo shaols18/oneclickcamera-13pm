@@ -1303,6 +1303,10 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                         self.statusText = "已保存（点在空白处，自动保\(kind)清晰，其余虚化）"
                     } else if outcome.path.hasPrefix("person") || outcome.path.hasPrefix("object") {
                         self.statusText = "已保存（点中主体：\(outcome.path)，其余虚化）"
+                    } else if outcome.path == "saliency" {
+                        // 实例分割与全体人分割都没交结果，用显著性兜底出的 mask。
+                        // 如实说明，避免用户以为精准分割成功。
+                        self.statusText = "已保存（智能估计主体，其余虚化）"
                     } else {
                         self.statusText = "已保存（\(outcome.path)）"
                     }

@@ -17,6 +17,17 @@ import Vision
 /// v0.11.17 起同时覆盖**非人主体**：拍咖啡杯、静物、美食时，
 /// 人像分割会因为「画面里没人」而整体退化成不虚化。因此加入
 /// `VNGenerateForegroundInstanceMaskRequest`（iOS 17，分割显著前景物体，不限人）。
+///
+/// v0.11.20 修的是**回退链断裂**：v0.11.19 在「person 与 object 两个实例请求
+/// 都返回 nil」时直接 `return person`（= nil），永远走不到
+/// `VNGeneratePersonSegmentationRequest`，更走不到显著性兜底。
+/// 标定 CSV 的硬证据是 render_path = `none` + subject_count = 0
+/// （已经进了渲染分支，但分割器交不出 mask）。
+/// 现在改成严格四级回退，任何一级拿不到可用 mask 都**交给下一级**，不允许提前返回 nil：
+///   1. 实例分割（分人 / 分物，点谁保谁）
+///   2. 全体人分割（iOS 15+，最稳，但分不出个体也认不了物体）
+///   3. 显著性兜底（iOS 13+，自适应阈值，不要求画面里有人/有可识别物体）
+///   4. nil（真的什么都分不出来 → 不虚化，但仍会写标定 CSV 留下证据）
 enum SubjectSegmenter {
 
     struct Result {
@@ -28,7 +39,7 @@ enum SubjectSegmenter {
         let subjectCount: Int
         /// 实际走的路径，写进标定 CSV：
         /// "person" / "object" = 分主体；"person-all" / "object-all" = 全体；
-        /// "miss" = 点在主体外，未虚化
+        /// "saliency" = 显著性兜底；"miss" = 点在主体外，未虚化
         let path: String
     }
 
@@ -38,24 +49,41 @@ enum SubjectSegmenter {
 
     static func segment(_ image: CIImage, tapPoint: CGPoint?) -> Result? {
         let scaled = downscale(image)
+
         if #available(iOS 17.0, *) {
-            // 先按人分：人物边缘（发丝、手指）明显优于通用物体分割，
+            // 第 1 级：按人分。人物边缘（发丝、手指）明显优于通用物体分割，
             // 画面里有人时优先走这条。
-            let person = segment(image: scaled, tapPoint: tapPoint, kind: .person)
-            // 人物分割「命中」才直接用。若它判为 miss（用户点的是杯子而不是人），
-            // 不能就此收工——画面里可能同时有人和杯，用户要的是他点的那个。
-            // 这时继续按通用前景物体分一次，把杯子找出来。
-            if let p = person, p.path != "miss" { return p }
-            // 没有人（咖啡杯、静物、美食）→ 按通用前景物体分。
-            let object = segment(image: scaled, tapPoint: tapPoint, kind: .object)
-            if let o = object { return o }
-            return person
+            if let p = segment(image: scaled, tapPoint: tapPoint, kind: .person) {
+                return p
+            }
+            // 第 1 级续：没有人（咖啡杯、静物、美食）→ 按通用前景物体分。
+            // 注意：这里**不能** `return person`。v0.11.19 就是在这里把 nil
+            // 直接返回，导致回退链断在半空。
+            if let o = segment(image: scaled, tapPoint: tapPoint, kind: .object) {
+                return o
+            }
         }
-        // iOS 16 回退：只能整体分人，分不出个体也认不了物体。
-        return segmentAllPeople(scaled, tapPoint: tapPoint)
+
+        // 第 2 级：全体人分割。iOS 16 上这是唯一路径，iOS 17 上是兜底。
+        // 必须校验 mask 真有内容——全黑 mask 一旦被当成"成功"返回，
+        // 后面两级就没有机会了，等于把链条又焊断一次。
+        if let all = segmentAllPeople(scaled, tapPoint: tapPoint),
+           maskHasContent(all.mask) {
+            return all
+        }
+
+        // 第 3 级：显著性兜底。不要求画面里有人，也不要求物体可被实例化识别，
+        // 只要"有一块比周围更吸引注意的区域"就能出 mask。
+        if let sal = segmentBySaliency(scaled) {
+            return sal
+        }
+
+        // 第 4 级：真的分不出来 → 不虚化。上层会跳过虚化并写标定 CSV 留下证据，
+        // 绝不拿垃圾 mask 去糊整张照片。
+        return nil
     }
 
-    // MARK: iOS 17+ 分主体（点谁保谁）
+    // MARK: 第 1 级：iOS 17+ 分主体（点谁保谁）
 
     @available(iOS 17.0, *)
     private enum Kind { case person, object }
@@ -111,6 +139,7 @@ enum SubjectSegmenter {
             }
         }
         let count = distinct.count
+        // 一个实例都没有 = 这一级没结果，交给下一级（不是"判 miss"）。
         guard count > 0 else { return nil }
 
         let base = (kind == .person) ? "person" : "object"
@@ -139,10 +168,10 @@ enum SubjectSegmenter {
 
         // keep = 要保留的实例值。tapPoint 为 nil 时保留全部主体。
         let keep: Set<UInt8> = tapPoint == nil ? distinct : [keepValue]
-        guard let out = makeMask(w, h),
-              let dst = CVPixelBufferGetBaseAddress(out) else { return nil }
+        guard let out = makeMask(w, h) else { return nil }
         CVPixelBufferLockBaseAddress(out, [])
         defer { CVPixelBufferUnlockBaseAddress(out, []) }
+        guard let dst = CVPixelBufferGetBaseAddress(out) else { return nil }
         let dstRB = CVPixelBufferGetBytesPerRow(out)
         var kept = 0
         let total = w * h
@@ -163,9 +192,9 @@ enum SubjectSegmenter {
         // 否则全黑 mask 反转成全白，会把整张照片糊成一片。
         let ratio = Double(kept) / Double(max(total, 1))
         if ratio < 0.005 || ratio > 0.98 {
-            guard let blank = makeMask(w, h) else { return nil }
-            return Result(mask: blank, tappedSubject: false,
-                          subjectCount: count, path: "miss")
+            // 关键：这里**不返回 miss**，而是返回 nil 让下一级接手。
+            // 退化 mask 只说明这一级没分好，不代表画面里没有主体。
+            return nil
         }
         // path 区分：`person`/`object` = 点中；`person-auto`/`object-auto` = 点空后兜底；
         // `-all` = 无点按信息保留全部主体。
@@ -180,7 +209,7 @@ enum SubjectSegmenter {
         return Result(mask: out, tappedSubject: tappedHit, subjectCount: count, path: path)
     }
 
-    // MARK: iOS 16 回退（全体人分割）
+    // MARK: 第 2 级：全体人分割（iOS 15+）
 
     private static func segmentAllPeople(_ image: CIImage, tapPoint: CGPoint?) -> Result? {
         let req = VNGeneratePersonSegmentationRequest()
@@ -198,10 +227,141 @@ enum SubjectSegmenter {
         // 点按位置无法判定命中与否，因此不做「点在背景就不虚化」——
         // 宁可虚化也不静默失效（静默失效正是 v0.11.16 之前的老毛病）。
         _ = tapPoint
+        // 全黑 mask 会被上层判为"没内容"，从而继续往下走显著性兜底。
         return Result(mask: buf, tappedSubject: true, subjectCount: 0, path: "person-all")
     }
 
+    // MARK: 第 3 级：显著性兜底（iOS 13+）
+
+    /// 注意力显著性热力图 → 二值 mask。
+    ///
+    /// 为什么需要这一级：13PM 单广角拍咖啡杯这类场景，`VNGeneratePersonInstanceMaskRequest`
+    /// 会因为「没人」直接返回空，`VNGenerateForegroundInstanceMaskRequest` 在主体不够
+    /// "显著可实例化"时同样可能返回空。两者都空就彻底没 mask 了。
+    /// 显著性图不要求语义类别，只要画面里存在对比更强的区域就给分，能救回这类场景。
+    ///
+    /// 阈值取 `mean + 0.5σ` 自适应：亮场景、暗场景、高对比、低对比都能自动贴合，
+    /// 不用人工调参（固定阈值在美食这种大面积暖色画面必翻车）。
+    /// 边缘用两段阈值做羽化（0 → 255 线性过渡），避免 CIBlendWithMask 出硬边。
+    private static func segmentBySaliency(_ image: CIImage) -> Result? {
+        let req = VNGenerateAttentionBasedSaliencyImageRequest()
+        let handler = VNImageRequestHandler(ciImage: image, options: [:])
+        do {
+            try handler.perform([req])
+        } catch {
+            return nil
+        }
+        guard let obs = req.results?.first as? VNSaliencyImageObservation else { return nil }
+        let buf = obs.pixelBuffer
+        let fmt = CVPixelBufferGetPixelFormatType(buf)
+        let w = CVPixelBufferGetWidth(buf)
+        let h = CVPixelBufferGetHeight(buf)
+        guard w > 8, h > 8 else { return nil }
+
+        CVPixelBufferLockBaseAddress(buf, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buf) else { return nil }
+        let rb = CVPixelBufferGetBytesPerRow(buf)
+
+        let n = w * h
+        // 显著性图原始值是热力权重（0~1）。统一归一化成 Float 数组再处理，
+        // 这样 32F / 8U 两种输出格式走同一套阈值逻辑。
+        var v = [Float](repeating: 0, count: n)
+        var sum = 0.0
+        var sum2 = 0.0
+        if fmt == kCVPixelFormatType_OneComponent32Float {
+            for y in 0..<h {
+                let row = base.advanced(by: y * rb).assumingMemoryBound(to: Float.self)
+                for x in 0..<w {
+                    let f = row[x].isFinite ? row[x] : 0
+                    v[y * w + x] = f
+                    sum += Double(f)
+                    sum2 += Double(f) * Double(f)
+                }
+            }
+        } else if fmt == kCVPixelFormatType_OneComponent8 {
+            for y in 0..<h {
+                let row = base.advanced(by: y * rb).assumingMemoryBound(to: UInt8.self)
+                for x in 0..<w {
+                    let f = Float(row[x]) / 255.0
+                    v[y * w + x] = f
+                    sum += Double(f)
+                    sum2 += Double(f) * Double(f)
+                }
+            }
+        } else {
+            return nil
+        }
+
+        let dn = Double(max(n, 1))
+        let mean = sum / dn
+        let variance = max(sum2 / dn - mean * mean, 0)
+        let sigma = variance.squareRoot()
+        let hi = Float(mean + 0.6 * sigma)
+        // 羽化下界：低于它算纯背景。上限必须严格大于下限，否则除零。
+        let lo = Float(max(mean + 0.1 * sigma, 0.001))
+        guard hi > lo else { return nil }
+
+        guard let out = makeMask(w, h) else { return nil }
+        CVPixelBufferLockBaseAddress(out, [])
+        defer { CVPixelBufferUnlockBaseAddress(out, []) }
+        guard let dst = CVPixelBufferGetBaseAddress(out) else { return nil }
+        let dstRB = CVPixelBufferGetBytesPerRow(out)
+
+        // 只统计"硬阈值"像素数用于健康度判断；羽化区不算，
+        // 否则大面积渐变会让比例失真。
+        var hard = 0
+        let span = hi - lo
+        for y in 0..<h {
+            let dRow = dst.advanced(by: y * dstRB).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<w {
+                let f = v[y * w + x]
+                if f >= hi {
+                    dRow[x] = 255
+                    hard += 1
+                } else if f > lo {
+                    // 线性羽化：lo → 0，hi → 255
+                    let a = (f - lo) / span
+                    dRow[x] = UInt8(min(max(a * 255.0, 0), 255))
+                } else {
+                    dRow[x] = 0
+                }
+            }
+        }
+
+        // 保护：显著性图几乎必然"有一块最亮"，所以只挡两种病态情况——
+        // 硬阈值区太大（把全图当主体）或几乎没有硬阈值区（等于没分出来）。
+        let total = Double(max(w * h, 1))
+        let hardRatio = Double(hard) / total
+        guard hardRatio >= 0.01, hardRatio <= 0.90 else { return nil }
+
+        return Result(mask: out, tappedSubject: true, subjectCount: 1, path: "saliency")
+    }
+
     // MARK: 工具
+
+    /// mask 是否真的有内容：255 像素占比落在 0.5%~98% 之间才算可用。
+    /// 全黑 mask 会让整张照片一糊到底（反转后全白 → 全体当背景），
+    /// 必须能在这一层被识别出来并放行给下一级。
+    private static func maskHasContent(_ mask: CVPixelBuffer) -> Bool {
+        guard CVPixelBufferGetPixelFormatType(mask) == kCVPixelFormatType_OneComponent8 else {
+            return false
+        }
+        let w = CVPixelBufferGetWidth(mask)
+        let h = CVPixelBufferGetHeight(mask)
+        guard w > 8, h > 8 else { return false }
+        CVPixelBufferLockBaseAddress(mask, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(mask, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(mask) else { return false }
+        let rb = CVPixelBufferGetBytesPerRow(mask)
+        var hit = 0
+        for y in 0..<h {
+            let row = base.advanced(by: y * rb).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<w where row[x] > 127 { hit += 1 }
+        }
+        let ratio = Double(hit) / Double(max(w * h, 1))
+        return ratio >= 0.005 && ratio <= 0.98
+    }
 
     /// 缩小到长边不超过 maxSide，保持比例；已经够小则原样返回。
     private static func downscale(_ image: CIImage) -> CIImage {
