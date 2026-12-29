@@ -992,10 +992,10 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         if lock {
             // v0.12.0：不再直接调 setExposureModeCustom——越界会抛 ObjC 异常闪退。
             // 统一走安全封装：不能锁就退回自动，绝不能崩。
-            if let failure = setCustomExposureSafely(iso: targetISO, seconds: targetShutter,
+            if let failure = setCustomExposureSafely(iso: Double(targetISO), seconds: targetShutter,
                                                      device: device) {
                 // 没锁成功：把回报值改成设备当下的真实状态，避免 CSV 记假数据
-                targetISO = Double(device.iso)
+                targetISO = device.iso
                 targetShutter = CMTimeGetSeconds(device.exposureDuration)
                 lock = false
                 note = (note.map { $0 + "；" } ?? "") + failure
