@@ -48,6 +48,12 @@ struct PortraitRenderOutcome {
     var subjectCount: Int = 0
     /// 点按是否命中主体
     var tappedSubject: Bool = true
+    /// v0.11.21 诊断：保留区域占画面比例、点中实例占比、结果来源。
+    /// 用来复盘"分割器是否把背景误判成主体"——这正是 0.11.20 拍杯子时
+    /// path=person 却糊不干净上部背景的原因。
+    var coverage: Double = 0
+    var tapCoverage: Double = 0
+    var segmentSource: String = ""
 }
 
 enum PortraitRenderer {
@@ -191,6 +197,9 @@ enum PortraitRenderer {
         var pathUsed = "none"
         var subjectCount = 0
         var tappedSubject = true
+        var segCoverage: Double = 0
+        var segTapCoverage: Double = 0
+        var segSource = ""
 
         // 1. 背景虚化：语义分割优先，matte / 深度依次回退
         if blur != .off {
@@ -202,6 +211,9 @@ enum PortraitRenderer {
                 pathUsed = seg.path
                 subjectCount = seg.subjectCount
                 tappedSubject = seg.tappedSubject
+                segCoverage = seg.coverage
+                segTapCoverage = seg.tapCoverage
+                segSource = seg.source
                 // 分割输出 255 = 保留（主体），而 CIBlendWithMask 要「白 = 用模糊图」，
                 // 所以必须反转：主体变黑 → 保清晰，背景变白 → 虚化。
                 mask = invertedMask(from: seg.mask,
@@ -259,7 +271,10 @@ enum PortraitRenderer {
         return PortraitRenderOutcome(image: out, path: pathUsed,
                                      focusDistance: effectiveFocus,
                                      subjectCount: subjectCount,
-                                     tappedSubject: tappedSubject)
+                                     tappedSubject: tappedSubject,
+                                     coverage: segCoverage,
+                                     tapCoverage: segTapCoverage,
+                                     segmentSource: segSource)
     }
 
     /// 读取 matte 在指定显示点（左上原点归一化）附近的前景占比（0 = 纯背景，1 = 纯人物）。

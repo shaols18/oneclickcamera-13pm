@@ -41,6 +41,14 @@ enum SubjectSegmenter {
         /// "person" / "object" = 分主体；"person-all" / "object-all" = 全体；
         /// "saliency" = 显著性兜底；"miss" = 点在主体外，未虚化
         let path: String
+        /// v0.11.21：保留区域占全画面比例（0..1）。
+        /// 用于两路交叉仲裁，也写进标定 CSV 便于事后复盘谁误检。
+        var coverage: Double = 0
+        /// v0.11.21：点按处所属实例的覆盖率（0..1）；nil tapPoint 时 = coverage。
+        /// 这个值比 coverage 更能说明「分割器认为用户点的那个东西有多大」。
+        var tapCoverage: Double = 0
+        /// v0.11.21：结果由哪一路给出（person/object/saliency），仅用于诊断列。
+        var source: String = ""
     }
 
     /// 分割输入用的长边上限。Vision 内部也会缩放，但自己控制输入尺寸
@@ -51,16 +59,20 @@ enum SubjectSegmenter {
         let scaled = downscale(image)
 
         if #available(iOS 17.0, *) {
-            // 第 1 级：按人分。人物边缘（发丝、手指）明显优于通用物体分割，
-            // 画面里有人时优先走这条。
-            if let p = segment(image: scaled, tapPoint: tapPoint, kind: .person) {
-                return p
-            }
-            // 第 1 级续：没有人（咖啡杯、静物、美食）→ 按通用前景物体分。
-            // 注意：这里**不能** `return person`。v0.11.19 就是在这里把 nil
-            // 直接返回，导致回退链断在半空。
-            if let o = segment(image: scaled, tapPoint: tapPoint, kind: .object) {
-                return o
+            // v0.11.21：人像分割**不再无条件优先**。
+            //
+            // 硬证据（标定 CSV 05:12:27）：画面里只有杯子和咖啡，没有人，
+            // 但 VNGeneratePersonInstanceMaskRequest 报了 subject_count=1，
+            // 于是 path=person 被直接采纳。那片"人"实际覆盖了左上大片背景，
+            // 结果整片背景保持清晰——量测显示画面上部 1/3 的 lapvar 是
+            // 1165~2075，而 iPhone 人像同一区域是 8.6~11.5（彻底糊掉）。
+            // 观感就是"背景没虚化干净、主体不像主体"。
+            //
+            // 现在两路都跑，交叉仲裁：只在人像结果"足够像一个人"时才采纳。
+            let person = segment(image: scaled, tapPoint: tapPoint, kind: .person)
+            let object = segment(image: scaled, tapPoint: tapPoint, kind: .object)
+            if let pick = arbitrate(person: person, object: object, tapPoint: tapPoint) {
+                return pick
             }
         }
 
@@ -81,6 +93,80 @@ enum SubjectSegmenter {
         // 第 4 级：真的分不出来 → 不虚化。上层会跳过虚化并写标定 CSV 留下证据，
         // 绝不拿垃圾 mask 去糊整张照片。
         return nil
+    }
+
+    /// 人像 vs 物体两路结果的仲裁。
+    ///
+    /// 判据不是"谁先成功"，而是"谁更像用户点的那个东西"：
+    ///  · 人像结果若判定用户点中的实例占画面超过 `personMaxTapCoverage`，
+    ///    基本可以断定是误检（一个人不可能占满画面），降级到物体分割；
+    ///  · 人像结果整体覆盖率过大（超过 `personMaxTotalCoverage`）同理；
+    ///  · 物体结果若比人像结果"更贴点"（点中实例更小、更聚焦），优先物体；
+    ///  · 其余情况仍按原优先级走人像——人体边缘（发丝、手指）确实更好。
+    @available(iOS 17.0, *)
+    private static func arbitrate(person: Result?, object: Result?,
+                                  tapPoint: CGPoint?) -> Result? {
+        /// 点中实例占画面超过这个比例 → 人像结果不可信
+        let personMaxTapCoverage = 0.60
+        /// 人像整体保留区域上限（一张人像照里人占 60% 已经算特写）
+        let personMaxTotalCoverage = 0.75
+        /// 点中实例覆盖率下限：小于这个值说明点在了极细碎的噪点上，同样不可信
+        let minTapCoverage = 0.002
+
+        guard let p = person else { return rejectIfDegenerate(object) }
+        guard let o = object else {
+            // 没有物体结果可比对，只能单独审人像结果
+            return personLooksPlausible(p, tapMax: personMaxTapCoverage,
+                                        totalMax: personMaxTotalCoverage,
+                                        tapMin: minTapCoverage) ? p : nil
+        }
+
+        let pOK = personLooksPlausible(p, tapMax: personMaxTapCoverage,
+                                       totalMax: personMaxTotalCoverage,
+                                       tapMin: minTapCoverage)
+        let oOK = objectLooksPlausible(o)
+
+        if pOK && oOK {
+            // 两路都说得通。此时按「点中实例谁更聚焦」取舍：
+            // 人像误检的典型特征就是点中实例异常大，物体分割给出的是杯子本体。
+            if tapPoint != nil, p.tapCoverage > personMaxTapCoverage * 0.6,
+               o.tapCoverage > 0, o.tapCoverage < p.tapCoverage * 0.8 {
+                return o
+            }
+            return p
+        }
+        if pOK { return p }
+        if oOK { return o }
+
+        // 两路都不可信：宁可交给下一级兜底，也不拿可疑 mask 去糊照片。
+        return nil
+    }
+
+    /// 人像结果是否可信（覆盖率维度）。
+    @available(iOS 17.0, *)
+    private static func personLooksPlausible(_ r: Result,
+                                             tapMax: Double, totalMax: Double,
+                                             tapMin: Double) -> Bool {
+        guard r.path != "miss" else { return false }
+        if r.tapCoverage > tapMax { return false }      // 点中的"人"大得不像人
+        if r.coverage > totalMax { return false }        // 整体保留区太大
+        if r.tapCoverage > 0 && r.tapCoverage < tapMin { return false }  // 太小像噪点
+        return true
+    }
+
+    /// 物体结果是否可信：只要不退化（不是几乎全图或几乎全无）就接受。
+    @available(iOS 17.0, *)
+    private static func objectLooksPlausible(_ r: Result) -> Bool {
+        guard r.path != "miss" else { return false }
+        if r.coverage <= 0.002 { return false }
+        if r.coverage > 0.92 { return false }
+        return true
+    }
+
+    @available(iOS 17.0, *)
+    private static func rejectIfDegenerate(_ r: Result?) -> Result? {
+        guard let r else { return nil }
+        return objectLooksPlausible(r) ? r : nil
     }
 
     // MARK: 第 1 级：iOS 17+ 分主体（点谁保谁）
@@ -206,7 +292,21 @@ enum SubjectSegmenter {
         } else {
             path = "\(base)-auto"
         }
-        return Result(mask: out, tappedSubject: tappedHit, subjectCount: count, path: path)
+        // v0.11.21：写出覆盖率诊断值，供两路交叉仲裁与事后复盘。
+        // tapCoverage 是「点中那个实例」占画面的比例——判断误检的关键指标：
+        // 人在画面里不可能占 60% 以上，一旦超了就是分割器把背景当成了人。
+        //
+        // 注意 tapPoint == nil 的情况：此时 keep = distinct（保留全部主体），
+        // keepValue 从未被赋值，仍是 0。若直接拿 pixelCount[0] 会得到 0，
+        // 会让人像结果被误判成"点中区域太小"而错误降级。所以这里回退成整体覆盖率。
+        let tapCoverage: Double
+        if tapPoint == nil || keepValue == 0 {
+            tapCoverage = ratio
+        } else {
+            tapCoverage = Double(pixelCount[Int(keepValue)]) / Double(max(total, 1))
+        }
+        return Result(mask: out, tappedSubject: tappedHit, subjectCount: count, path: path,
+                      coverage: ratio, tapCoverage: tapCoverage, source: base)
     }
 
     // MARK: 第 2 级：全体人分割（iOS 15+）
@@ -228,7 +328,8 @@ enum SubjectSegmenter {
         // 宁可虚化也不静默失效（静默失效正是 v0.11.16 之前的老毛病）。
         _ = tapPoint
         // 全黑 mask 会被上层判为"没内容"，从而继续往下走显著性兜底。
-        return Result(mask: buf, tappedSubject: true, subjectCount: 0, path: "person-all")
+        return Result(mask: buf, tappedSubject: true, subjectCount: 0,
+                      path: "person-all", source: "person-all")
     }
 
     // MARK: 第 3 级：显著性兜底（iOS 13+）
@@ -335,7 +436,8 @@ enum SubjectSegmenter {
         let hardRatio = Double(hard) / total
         guard hardRatio >= 0.01, hardRatio <= 0.90 else { return nil }
 
-        return Result(mask: out, tappedSubject: true, subjectCount: 1, path: "saliency")
+        return Result(mask: out, tappedSubject: true, subjectCount: 1,
+                      path: "saliency", coverage: hardRatio, source: "saliency")
     }
 
     // MARK: 工具

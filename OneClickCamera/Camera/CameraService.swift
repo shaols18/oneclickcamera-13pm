@@ -33,6 +33,11 @@ struct CaptureRecord: Codable {
     var subjectCount: Int = 0
     /// v0.11.17：点按是否命中主体；false = 点在背景，本次未虚化
     var tappedSubject: Bool = true
+    /// v0.11.21 诊断：保留区域占画面比例、点中实例占比、结果来源。
+    /// 拍杯子那次 path=person 却糊不干净，就是靠这三个值定位到"人像分割误检"。
+    var segCoverage: Float = -1
+    var segTapCoverage: Float = -1
+    var segSource: String = "-"
 }
 
 // MARK: - 画幅
@@ -1318,6 +1323,10 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                     rec.tapNormY = Float(tap?.y ?? -1)
                     rec.subjectCount = outcome.subjectCount
                     rec.tappedSubject = outcome.tappedSubject
+                    // v0.11.21：把分割诊断值落盘，用来确认仲裁是否真的挡掉了误检。
+                    rec.segCoverage = Float(outcome.coverage)
+                    rec.segTapCoverage = Float(outcome.tapCoverage)
+                    rec.segSource = outcome.segmentSource.isEmpty ? "-" : outcome.segmentSource
                     self.lastCapturedRecord = rec
                     self.lastCapturedImage = UIImage(data: data)
                 } else {

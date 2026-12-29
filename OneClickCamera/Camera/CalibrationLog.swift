@@ -8,8 +8,10 @@ final class CalibrationLog {
     private let fileName = "calibration_13pm.csv"
     /// 逐列只追加在末尾，兼容已生成的旧 CSV（读端按列号取值，多出的列忽略即可）。
     /// v0.11.16 新增 render_path / focus_m / tap_x / tap_y；
-    /// v0.11.17 新增 subject_count / tapped_subject（分主体识别了几个人/物、点按是否命中）。
-    private let header = "timestamp,preset_id,preset_name,device_model,ios_version,lens,actual_iso,actual_shutter_s,actual_wb_kelvin,ev_bias,user_ev_delta,quality,proraw,fallback_reason,user_rating,deleted,zoom_factor,render_path,focus_m,tap_x,tap_y,subject_count,tapped_subject\n"
+    /// v0.11.17 新增 subject_count / tapped_subject（分主体识别了几个人/物、点按是否命中）；
+    /// v0.11.21 新增 seg_coverage / seg_tap_coverage / seg_source
+    /// （保留区占画面比例、点中实例占比、结果来源 —— 用于定位人像分割误检）。
+    private let header = "timestamp,preset_id,preset_name,device_model,ios_version,lens,actual_iso,actual_shutter_s,actual_wb_kelvin,ev_bias,user_ev_delta,quality,proraw,fallback_reason,user_rating,deleted,zoom_factor,render_path,focus_m,tap_x,tap_y,subject_count,tapped_subject,seg_coverage,seg_tap_coverage,seg_source\n"
 
     private var fileURL: URL {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -39,7 +41,10 @@ final class CalibrationLog {
             String(format: "%.3f", r.tapNormX),
             String(format: "%.3f", r.tapNormY),
             String(r.subjectCount),
-            r.tappedSubject ? "1" : "0"
+            r.tappedSubject ? "1" : "0",
+            String(format: "%.3f", r.segCoverage),
+            String(format: "%.3f", r.segTapCoverage),
+            r.segSource
         ].map(Self.escape).joined(separator: ",") + "\n"
         guard let data = line.data(using: .utf8) else { return }
         if let handle = try? FileHandle(forWritingTo: fileURL) {
