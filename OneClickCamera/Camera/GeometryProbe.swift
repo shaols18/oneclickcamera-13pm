@@ -31,12 +31,12 @@ enum GeometryProbe {
         parts.append("screen=\(size(scr.size))@\(n(UIScreen.main.scale))")
         parts.append("clipping=\(size(clipping.bounds.size))")
         parts.append("spin_bounds=\(size(clipping.spinView.bounds.size)) spin_center=\(pt(clipping.spinView.center))")
-        parts.append("pl_frame=\(rect(pl.frame)) pl_bounds=\(size(pl.bounds))")
+        parts.append("pl_frame=\(rect(pl.frame)) pl_bounds=\(size(pl.bounds.size))")
         parts.append("pl_anchor=\(pt(pl.anchorPoint)) pl_pos=\(pt(pl.position))")
         parts.append("pl_gravity=\(pl.videoGravity.rawValue)")
         if let win = clipping.window {
             parts.append("pl_in_window=\(rect(pl.convert(pl.bounds, to: win.layer)))")
-            parts.append("spin_in_window=\(rect(clipping.spinView.convert(clipping.spinView.bounds, to: win.layer)))")
+            parts.append("spin_in_window=\(rect(clipping.spinView.layer.convert(clipping.spinView.layer.bounds, to: win.layer)))")
         }
         if let conn = pl.connection {
             if #available(iOS 17.0, *) { parts.append("pl_rot=\(conn.videoRotationAngle)") }
