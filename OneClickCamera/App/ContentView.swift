@@ -1463,7 +1463,7 @@ struct ContentView: View {
         .presentationDetents([.medium, .large])
     }
 
-    // MARK: - 参数 / 人像调节面板（按需打开）
+    // MARK: - 参数面板（v0.14.0：纯标准化摄影，无虚化/美颜选项）
 
     private var parametersSheet: some View {
         NavigationStack {
@@ -1479,44 +1479,7 @@ struct ContentView: View {
                         paramRow("画质优先", a.quality)
                     }
                     paramRow("画幅", camera.aspectRatio.rawValue)
-                    // v0.11.17：虚化不再依赖深度图，改用语义分割。这两行的旧文案
-                    // （「不支持」）会让人误以为功能坏了，改成实际使用的引擎。
-                    paramRow("虚化引擎", "语义分割（无需深度图）")
-                    paramRow("深度图采集", camera.supportsDepthData ? "支持" : "不支持")
-                }
-
-                // v0.11.18：虚化/美颜面板不再只在人像场景显示。
-                // 虚化已与场景解耦，任何预设下都能调；藏起来等于让人找不到开关。
-                Section("景深与美颜") {
-                    Picker("背景虚化", selection: $camera.portraitBlur) {
-                        ForEach(PortraitBlurLevel.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    HStack {
-                        Text("轻度美颜")
-                        Spacer()
-                        Text("\(Int(camera.beautyStrength * 100))%")
-                            .font(.subheadline.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                    Slider(value: $camera.beautyStrength, in: 0...1, step: 0.1)
-                    Text("虚化对任何场景生效：点一下屏幕，你点的那个主体保清晰，其余虚化。"
-                         + "点在空白处会自动保画面中最大的主体。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                if camera.lastPortraitSource != nil {
-                    Section("上一张可再调") {
-                        Button(camera.isPortraitRendering ? "处理中…" : "按当前设置另存为新照片") {
-                            camera.reRenderAndSavePortrait()
-                        }
-                        .disabled(camera.isPortraitRendering)
-                        Text(camera.lastPortraitSource?.portraitMatte != nil
-                             ? "本次已用系统人像分割 matte 虚化；取景器不预览景深，不支持系统人像光效。"
-                             : "本次用语义分割虚化（无需深度图）；取景器不预览景深，不支持系统人像光效。")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
+                    paramRow("成像路径", "直出 · 无虚化/美颜后期")
                 }
 
                 if !camera.lastWarnings.isEmpty {
@@ -1527,7 +1490,7 @@ struct ContentView: View {
                     }
                 }
             }
-            .navigationTitle("参数与人像")
+            .navigationTitle("参数")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

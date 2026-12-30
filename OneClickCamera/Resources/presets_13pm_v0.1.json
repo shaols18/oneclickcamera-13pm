@@ -1,7 +1,7 @@
 {
   "schema_version": "1.2",
   "name": "iPhone 13 Pro Max 高频场景预设库",
-  "status": "v0.6_scene_params_locked",
+  "status": "v0.7_standard_only_no_blur",
   "generated": "2026-12-30",
   "device_profile": {
     "model": "iPhone 13 Pro Max",
@@ -489,46 +489,6 @@
       "support_required": "仅限静止主体：双手握持、倚靠固定物、屏息；3 帧平均带帧差运动检测，检测到移动自动退回最清晰单帧",
       "warning": "3x 长焦 f/2.8 比 1x 主摄少 1.8 档进光；能走近两步就用 1x 拍，不要数码变焦硬拉到 6x 以上。主体在动请改用「运动抓拍」且勿叠帧。",
       "tuning": "长焦 f/2.8 比主摄少 1.8 档进光，1/80s 是 77mm 安全快门（1/77s）的临界值"
-    },
-    {
-      "id": "portrait_bokeh_beauty",
-      "name": "人像 · 虚化美颜",
-      "priority": 11,
-      "lock_strategy": "shutter_priority",
-      "quality_prioritization": "quality",
-      "lens": "wide",
-      "locked": [
-        "shutter",
-        "focus",
-        "iso_range"
-      ],
-      "auto": [
-        "iso",
-        "wb"
-      ],
-      "iso": {
-        "mode": "auto",
-        "min_value": 32,
-        "max_value": 50,
-        "note": "ISO 固定在 32~50：AE 在该区间内自测保亮度，超出即由预设接管"
-      },
-      "shutter": {
-        "mode": "manual",
-        "seconds": 0.003125,
-        "label": "1/320s",
-        "note": "固定快门：保证同场景每次拍摄参数一致（标准化摄影的核心）"
-      },
-      "wb_kelvin": {
-        "mode": "auto",
-        "note": "AWB 保肤色；混合光下锁 K 易偏色"
-      },
-      "focus": "点按人脸对焦并长按锁定 AE/AF",
-      "format": "HEIF（同帧采集深度图，App 内可调景深虚化 + 轻度美颜；自动关闭 ProRAW）",
-      "ev_bias": 0.0,
-      "night_stack_frames": 1,
-      "support_required": "依赖深度图；拍完在右上角「参数/人像」中可重调虚化与美颜强度并另存为新照片（仅本次打开内有效）",
-      "warning": "暗光或 3x 长焦下深度边缘可能失准；建议用 1x 主摄、光线均匀、人物与背景拉开距离；主体移动请改用「运动抓拍」。虚化与人像光效无法复刻系统原生计算摄影。",
-      "tuning": "人像虚化：1/320s 高于安全快门（1/26s）十倍，杜绝手持抖动带来的伪虚化"
     }
   ],
   "calibration": {

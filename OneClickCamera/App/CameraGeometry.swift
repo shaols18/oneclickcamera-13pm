@@ -94,18 +94,19 @@ struct CameraGeometry {
 
     /// 从已按 EXIF 转正的 UIImage（比例 = sensorAspect）按同一比例裁出成片区域。
     ///
-    /// v0.11.16：竖直方向的余量必须与预览取景框同构地分配（顶 40.5% / 底 59.5%），
-    /// 即同样叠加 `-0.095 × 余量` 的上移量。此前这里固定居中裁切，
-    /// 而预览框是上移的，于是 1:1 等有竖直余量的画幅会出现
-    /// 「取景框里的构图」与「成片里的构图」上下错位——看到的不等于拍到的。
+    /// v0.14.0 修（确证的双重偏移）：预览侧 `cropRect` 的 `-0.095 × 余量` 是把
+    /// **整幅传感器预览连同取景框一起**在屏幕上上移（`PreviewClippingView`
+    /// 同时平移 spinView 与 overlay），成片侧的裁切框与预览取景框以同一个
+    /// center 对齐，因此这里必须**居中裁切**，不能再叠一次偏移。
+    /// v0.11.16 在这里加了 `-0.095 × slackY`，导致 1:1 竖/横屏成片相对
+    /// 取景框额外上移 0.02375 × 传感器高度（约 13.6pt，画幅的 3%）；
+    /// 16:9 与 4:3 因 f.y = 1（slackY = 0）恰好不受影响，所以此前很难发现。
     func cropRect(inImageSize size: CGSize) -> CGRect {
         let f = sensorFraction
         let cw = size.width * f.x
         let ch = size.height * f.y
-        let slackY = max(size.height - ch, 0)
-        let offsetY = -0.095 * slackY
         return CGRect(x: (size.width - cw) / 2,
-                      y: (size.height - ch) / 2 + offsetY,
+                      y: (size.height - ch) / 2,
                       width: cw, height: ch)
     }
 }
