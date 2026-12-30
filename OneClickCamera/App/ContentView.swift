@@ -276,6 +276,7 @@ struct PreviewView: UIViewRepresentable {
                          offsetY: geometry.frameOffsetY)
         RotationBridge.shared.clippingView = v
         RotationBridge.shared.previewContainer = v.spinView
+        MainActor.assumeIsolated { GeometryProbe.record(clipping: v, geom: geometry) }
         return v
     }
 
@@ -287,6 +288,7 @@ struct PreviewView: UIViewRepresentable {
                               offsetY: geometry.frameOffsetY)
         RotationBridge.shared.clippingView = uiView
         RotationBridge.shared.previewContainer = uiView.spinView
+        MainActor.assumeIsolated { GeometryProbe.record(clipping: uiView, geom: geometry) }
     }
 }
 

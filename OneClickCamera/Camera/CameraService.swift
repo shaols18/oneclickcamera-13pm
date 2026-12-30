@@ -48,6 +48,9 @@ struct CaptureRecord: Codable {
     /// 0 = 该镜头不支持手动曝光或参数越界，退回了自动（不可复现）。
     /// 没有这一列，就无法证明"同场景两次拍摄参数一致"。
     var exposureLocked: Int = -1
+    /// v0.15.0 量测专用：拍摄瞬间的取景几何与变焦快照（定位 2 倍差后整体回退）
+    var diagPreview: String = "-"
+    var diagPhoto: String = "-"
 }
 
 // MARK: - 画幅
@@ -90,6 +93,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         var flashMode: AVCaptureDevice.FlashMode = .off
     }
     private var pendingSettings: [Int64: PendingShot] = [:]
+
+    /// v0.15.0 量测专用只读入口
+    var videoDeviceForProbe: AVCaptureDevice? { videoInput?.device }
 
     let previewLayer = AVCaptureVideoPreviewLayer()
     /// 画幅外压暗背景：与主预览共享同一 session，铺满整屏后压暗，
@@ -1192,7 +1198,7 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         var notes = lastWarnings
         notes.append(contentsOf: captureNotes)
         lastWarnings = notes
-        let record = CaptureRecord(
+        var record = CaptureRecord(
             timestamp: ISO8601DateFormatter().string(from: Date()),
             presetID: preset.id,
             presetName: preset.name,
@@ -1207,7 +1213,8 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             qualityPrioritization: preset.usesSpeedQuality ? "speed" : "quality",
             proRAW: useProRAW && settings.rawPhotoPixelFormatType != 0,
             fallbackReason: notes.joined(separator: " | "),
-            zoomFactor: Float(displayZoom)
+            zoomFactor: Float(displayZoom),
+            diagPreview: GeometryProbe.lastPreviewText
         )
         pendingSettings[settings.uniqueID] = PendingShot(record: record, totalFrames: frames, flashMode: flash)
         statusText = frames > 1 ? "连拍降噪 1/\(frames)…" : (burst ? "连拍中…" : "拍摄中…")
@@ -1392,6 +1399,10 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                             self.statusText = "已保存到相册"
                         }
                         var rec = pending.record
+                        rec.diagPhoto = GeometryProbe.photoText(photo: photo, rawData: finalData,
+                                                                outData: outData,
+                                                                aspect: self.aspectRatio,
+                                                                isLandscape: self.orientation.isLandscape)
                         rec.proRAW = isProxy
                         // 没走虚化/色温处理的路径同样要记锁定状态，
                         // 否则 CSV 里 exposure_locked 会是 -1，无法判断标准化有没有生效
