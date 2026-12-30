@@ -247,15 +247,19 @@ final class CameraPreviewContainer: UIView {
     private func updateLayerFrames() {
         guard targetSize.width > 1, targetSize.height > 1 else { return }
         let s = targetSize
-        let half = max(max(bounds.width, bounds.height) / 2,
-                       hypot(s.width, s.height) / 2)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let f = CGRect(x: -s.width / 2, y: -s.height / 2, width: s.width, height: s.height)
         if previewLayer.frame != f { previewLayer.frame = f }
-        let big = CGRect(x: -half, y: -half, width: half * 2, height: half * 2)
-        if backdropLayer.frame != big { backdropLayer.frame = big }
+        // v0.16.0 唯一根因修复（0.15.0 真机量测确证）：
+        // 真机上 previewLayer.connection == nil，实际渲染取景画面的是 backdropLayer。
+        // 此前 backdropLayer.frame = big（1020×1020 正方形），而取景框 f 仅为其中央
+        // 428×570.67 子矩形，于是取景只显示传感器中央 41.96% 区域、相对完整成片
+        // 放大 1/0.4196 ≈ 2.38 倍——正是用户量到的「取景杯宽 44.9%、成片 21.4%」。
+        // 两层统一为 f（3:4 竖，与取景框 1:1 重合），resizeAspectFill 显示完整
+        // 3024×4032 传感器，取景框即成片。
+        if backdropLayer.frame != f { backdropLayer.frame = f }
         CATransaction.commit()
     }
 }

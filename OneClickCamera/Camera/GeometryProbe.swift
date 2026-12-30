@@ -7,6 +7,7 @@ import UIKit
 @MainActor
 enum GeometryProbe {
     static var lastPreviewText: String = "-"
+    private static var lastWriteTime: Date = .distantPast
 
     private static var fileURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -44,6 +45,9 @@ enum GeometryProbe {
             parts.append("pl_active=\(conn.isActive)")
         }
         parts.append("bl_frame=\(rect(bl.frame))")
+        if let win = clipping.window {
+            parts.append("bl_in_window=\(rect(bl.convert(bl.bounds, to: win.layer)))")
+        }
         parts.append("geom_crop=\(rect(geom.cropRect))")
         parts.append("geom_fill=\(rect(geom.previewFillRect))")
         parts.append("aspect=\(geom.aspect.rawValue) isLand=\(geom.isLandscape) sensorPort=\(geom.sensorIsPortrait)")
@@ -58,6 +62,9 @@ enum GeometryProbe {
 
         let line = parts.joined(separator: " | ")
         lastPreviewText = line
+        let now = Date()
+        guard now.timeIntervalSince(lastWriteTime) > 1.0 else { return }
+        lastWriteTime = now
         let text = line + "\n"
         if FileManager.default.fileExists(atPath: fileURL.path),
            let handle = try? FileHandle(forWritingTo: fileURL) {
