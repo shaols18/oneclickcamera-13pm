@@ -172,6 +172,11 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     private var focusIndicatorResetWorkItem: DispatchWorkItem?
     private var presetWarnings: [String] = []
     private var restoreAutoExposureAfterCapture = false
+    /// v0.17.0：applyPreset 原先在 AE 刚切连续自动曝光时同步读 device.iso 并立刻锁死，
+    /// 采到的是未收敛的初始低 ISO，取景因此偏暗、必须点一下聚焦解除 custom 才变亮。
+    /// 改为让 AE 先自由收敛再采样锁定；generation + WorkItem 保证快速切场景/点按时旧任务不串场。
+    private var presetApplyGeneration: UInt64 = 0
+    private var deferredExposureWorkItem: DispatchWorkItem?
 
     struct AppliedExposure {
         let iso: Double
@@ -572,6 +577,10 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     /// （取景框中心在屏幕上算出 0.464 而非 0.5），必须分开。
     func focus(at devicePoint: CGPoint, indicatorAt: CGPoint? = nil,
                subjectAt: CGPoint? = nil, evDelta: Double) {
+        // v0.17.0：用户点按聚焦即解除待执行的 AE 收敛后锁曝光，避免延迟任务覆盖手动意图。
+        presetApplyGeneration &+= 1
+        deferredExposureWorkItem?.cancel()
+        deferredExposureWorkItem = nil
         guard let device = videoInput?.device else { return }
         let p = CGPoint(x: min(max(devicePoint.x, 0.0), 1.0), y: min(max(devicePoint.y, 0.0), 1.0))
         do {
@@ -601,6 +610,9 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
     /// 长按锁定曝光与对焦；松手后保持，直到点按屏幕或切换场景。
     func lockExposureAndFocus(at devicePoint: CGPoint?, indicatorAt: CGPoint? = nil,
                               subjectAt: CGPoint? = nil) {
+        presetApplyGeneration &+= 1
+        deferredExposureWorkItem?.cancel()
+        deferredExposureWorkItem = nil
         guard let device = videoInput?.device else { return }
         do {
             try device.lockForConfiguration()
@@ -700,6 +712,10 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
     @discardableResult
     func applyPreset(_ preset: Preset, evDelta: Double = 0.0, respectPresetLens: Bool = true) -> [String] {
+        presetApplyGeneration &+= 1
+        let generation = presetApplyGeneration
+        deferredExposureWorkItem?.cancel()
+        deferredExposureWorkItem = nil
         activePreset = preset
         lastEVDelta = evDelta
         var warnings: [String] = []
@@ -741,43 +757,56 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
             let bias = Float(preset.evBias + evDelta)
             if preset.usesCustomExposure {
+                // v0.17.0：只让 AE 先收敛，再采样 ISO 锁死（固定快门 + 区间 ISO 规则不变）。
+                // 不可在刚设完 .continuousAutoExposure 的同一帧同步读 device.iso：
+                // 那时 AE 尚未收敛，会把初始低 ISO 锁死，取景偏暗且不会自动提亮，
+                // 必须点一下聚焦解除 custom 才恢复正常 —— 正是用户反馈的现象。
                 if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
                 }
                 if !setExposureBiasIfSupported(bias, device: device) {
                     warnings.append("当前镜头不支持曝光补偿，已忽略 EV \(bias)")
                 }
-                let sampledISO = Self.clamp(device.iso, caps.isoMin, caps.isoMax)
-                let targetISO = clampISO(sampledISO, preset: preset, caps: caps)
                 let targetShutter = clampShutter(preset.shutter.seconds ?? (1.0 / 200.0), caps: caps)
-
-                // v0.12.2：此处**必须**走 applyCustomExposureLocked，不能直接调
-                // setExposureModeCustom。切场景时参数越界同样是 objc 异常 + abort，
-                // 0.12.0 只守住了快门那一帧，这里是漏掉的第二个入口。
-                // 传 applyCustomExposureLocked 而不是 setCustomExposureSafely：
-                // 外层已经 lockForConfiguration，再锁一次会死锁（不可重入）。
-                if let failure = applyCustomExposureLocked(iso: Double(targetISO),
-                                                           seconds: targetShutter,
-                                                           device: device) {
-                    warnings.append(failure)
-                    // 锁不成时回报设备真实状态，不写假数据
-                    lastApplied = AppliedExposure(
-                        iso: Double(device.iso),
-                        shutterSeconds: CMTimeGetSeconds(device.exposureDuration),
-                        wbKelvin: preset.wbKelvin.value ?? 5500,
-                        evBias: Double(bias),
-                        quality: preset.usesSpeedQuality ? "speed" : "balanced"
-                    )
-                } else {
-                    lastApplied = AppliedExposure(
-                        iso: Double(targetISO),
-                        shutterSeconds: targetShutter,
-                        wbKelvin: preset.wbKelvin.value ?? 5500,
-                        evBias: Double(bias),
-                        quality: preset.usesSpeedQuality ? "speed" : "balanced"
-                    )
-                    warnings.append("曝光：自动测光采样 ISO \(Int(targetISO)) + 锁快门 \(preset.shutter.label ?? String(format: "1/%.0fs", 1/targetShutter))")
+                let note = "曝光：AE 收敛后采样 ISO + 锁快门 \(preset.shutter.label ?? String(format: "1/%.0fs", 1/targetShutter))"
+                let work = DispatchWorkItem { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self = self, self.presetApplyGeneration == generation else { return }
+                        guard self.activePreset?.id == preset.id,
+                              let curDevice = self.videoInput?.device,
+                              let curCaps = self.capabilities(),
+                              curDevice.exposureMode == .continuousAutoExposure else { return }
+                        let sampledISO = Self.clamp(curDevice.iso, curCaps.isoMin, curCaps.isoMax)
+                        let targetISO = self.clampISO(sampledISO, preset: preset, caps: curCaps)
+                        let quality = preset.usesSpeedQuality ? "speed" : "balanced"
+                        // 此处不持锁，走自加锁的安全封装（越界夹取 + 异常防护）。
+                        if let failure = self.setCustomExposureSafely(iso: Double(targetISO),
+                                                                     seconds: targetShutter,
+                                                                     device: curDevice) {
+                            self.lastApplied = AppliedExposure(
+                                iso: Double(curDevice.iso),
+                                shutterSeconds: CMTimeGetSeconds(curDevice.exposureDuration),
+                                wbKelvin: preset.wbKelvin.value ?? 5500,
+                                evBias: Double(bias),
+                                quality: quality
+                            )
+                            self.presetWarnings.append(failure)
+                        } else {
+                            self.lastApplied = AppliedExposure(
+                                iso: Double(targetISO),
+                                shutterSeconds: targetShutter,
+                                wbKelvin: preset.wbKelvin.value ?? 5500,
+                                evBias: Double(bias),
+                                quality: quality
+                            )
+                            self.presetWarnings.append("\(note) \(Int(targetISO))")
+                        }
+                        self.lastWarnings = self.presetWarnings
+                    }
                 }
+                deferredExposureWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
+                warnings.append("曝光：AE 收敛后锁快门 \(preset.shutter.label ?? String(format: "1/%.0fs", 1/targetShutter))")
             } else {
                 if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
