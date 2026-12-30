@@ -906,11 +906,11 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         min(max(seconds, caps.shutterMinSeconds), caps.shutterMaxSeconds)
     }
 
-    /// v0.18.0：锁曝光时保持 AE 的等效亮度（取景与成片共用这一个求解器）。
+    /// v0.19.0：防糊优先的等亮度曝光锁（取景与成片共用这一个求解器）。
     /// 同一光圈、同一 EV 补偿下，亮度 ∝ ISO / 快门。AE 收敛给出 (aeISO, aeShutter)，
-    /// 若把快门改成固定值 sFix 而不补偿 ISO，就会「打开亮一下 → 锁上变暗 → 点一下聚焦才恢复」。
-    /// 所以优先把 ISO 补偿到 aeISO * aeShutter / sFix；ISO 触预设/设备边界时，
-    /// 反向放宽快门到能维持目标亮度的最近值（仍守防糊上下限）。
+    /// 锁定时快门严格固定为预设值，ISO 补偿到 aeISO * aeShutter / 固定快门；
+    /// **绝不**在 ISO 触界时反向放宽快门——0.18.0 那样会把 1/4000s 放成 1/1s，
+    /// 镜头稍一移动就严重拖影。ISO 触设备上下限时如实提示场景与预设不匹配。
     private func resolveLockedExposure(sampledISO: Float, sampledShutter: Double,
                                        preset: Preset, caps: DeviceCapabilities)
         -> (iso: Float, shutter: Double, note: String) {
@@ -920,22 +920,19 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         let isoHiRaw = min(caps.isoMax, preset.iso.maxValue.map(Float.init) ?? caps.isoMax)
         let isoLo = isoLoRaw <= isoHiRaw ? isoLoRaw : caps.isoMin
         let isoHi = isoLoRaw <= isoHiRaw ? isoHiRaw : caps.isoMax
-        let sFloor = min(max(preset.shutter.minSeconds ?? caps.shutterMinSeconds,
-                             caps.shutterMinSeconds), caps.shutterMaxSeconds)
-        let sCap = min(max(preset.shutter.maxSeconds ?? caps.shutterMaxSeconds,
-                           sFloor), caps.shutterMaxSeconds)
-        let fixedS = min(max(clampShutter(preset.shutter.seconds ?? (1.0 / 200.0), caps: caps),
-                             sFloor), sCap)
+        let fixedS = clampShutter(preset.shutter.seconds ?? (1.0 / 200.0), caps: caps)
         let needISO = Double(isoAE) * (sAE / max(fixedS, 0.0001))
-        if needISO >= Double(isoLo) && needISO <= Double(isoHi) {
-            let iso = Float(needISO)
-            return (iso, fixedS, "曝光：AE 等亮度锁快门 \(preset.shutter.label ?? String(format: "1/%.0fs", 1 / fixedS)) + ISO \(Int(iso))")
+        let iso = Float(min(max(needISO, Double(caps.isoMin)), Double(caps.isoMax)))
+        let shutterLabel = preset.shutter.label ?? String(format: "1/%.0fs", 1 / fixedS)
+        var note = "曝光：锁快门 \(shutterLabel) + ISO \(Int(iso))"
+        if needISO > Double(caps.isoMax) * 1.02 {
+            note += "；已达设备 ISO 上限仍偏暗，当前光线低于此预设适用 EV，建议切换场景（防糊优先）"
+        } else if needISO < Double(caps.isoMin) * 0.98 {
+            note += "；已达设备 ISO 下限仍偏亮（防糊优先）"
+        } else if iso < isoLo || iso > isoHi {
+            note += "；按当前光线自动调整 ISO（预设建议 \(Int(isoLo))~\(Int(isoHi))）"
         }
-        let iso = Float(min(max(needISO, Double(isoLo)), Double(isoHi)))
-        let needS = sAE * (Double(isoAE) / Double(iso))
-        let finalS = min(max(needS, sFloor), sCap)
-        return (iso, finalS,
-                "曝光：ISO \(Int(iso)) 触界，快门 \(String(format: "1/%.0fs", 1 / max(finalS, 0.0001))) 保 AE 等亮度")
+        return (iso, fixedS, note)
     }
 
     private func cmTime(seconds: Double) -> CMTime {
