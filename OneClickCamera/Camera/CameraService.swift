@@ -757,18 +757,16 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
 
             let bias = Float(preset.evBias + evDelta)
             if preset.usesCustomExposure {
-                // v0.17.0：只让 AE 先收敛，再采样 ISO 锁死（固定快门 + 区间 ISO 规则不变）。
-                // 不可在刚设完 .continuousAutoExposure 的同一帧同步读 device.iso：
-                // 那时 AE 尚未收敛，会把初始低 ISO 锁死，取景偏暗且不会自动提亮，
-                // 必须点一下聚焦解除 custom 才恢复正常 —— 正是用户反馈的现象。
+                // v0.18.0：AE 先收敛，再用 resolveLockedExposure 做「等亮度」换算后锁死。
+                // v0.17.0 只延长了采样时机，却仍固定快门不补偿 ISO，锁上瞬间亮度必掉，
+                // 所以出现「亮一下→变暗→点一下聚焦才恢复」。此处与拍照路径共用同一求解器，
+                // 保证取景与成片处在同一曝光值。
                 if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
                 }
                 if !setExposureBiasIfSupported(bias, device: device) {
                     warnings.append("当前镜头不支持曝光补偿，已忽略 EV \(bias)")
                 }
-                let targetShutter = clampShutter(preset.shutter.seconds ?? (1.0 / 200.0), caps: caps)
-                let note = "曝光：AE 收敛后采样 ISO + 锁快门 \(preset.shutter.label ?? String(format: "1/%.0fs", 1/targetShutter))"
                 let work = DispatchWorkItem { [weak self] in
                     Task { @MainActor [weak self] in
                         guard let self = self, self.presetApplyGeneration == generation else { return }
@@ -776,12 +774,20 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                               let curDevice = self.videoInput?.device,
                               let curCaps = self.capabilities(),
                               curDevice.exposureMode == .continuousAutoExposure else { return }
-                        let sampledISO = Self.clamp(curDevice.iso, curCaps.isoMin, curCaps.isoMax)
-                        let targetISO = self.clampISO(sampledISO, preset: preset, caps: curCaps)
+                        let aeISO = Self.clamp(curDevice.iso, curCaps.isoMin, curCaps.isoMax)
+                        let aeShutter = min(max(CMTimeGetSeconds(curDevice.exposureDuration),
+                                                curCaps.shutterMinSeconds), curCaps.shutterMaxSeconds)
+                        let resolved = self.resolveLockedExposure(sampledISO: aeISO,
+                                                                  sampledShutter: aeShutter,
+                                                                  preset: preset, caps: curCaps)
                         let quality = preset.usesSpeedQuality ? "speed" : "balanced"
+                        ExposureProbe.record(phase: "preview", preset: preset.id,
+                                             aeISO: aeISO, aeShutter: aeShutter,
+                                             lockedISO: resolved.iso, lockedShutter: resolved.shutter,
+                                             note: resolved.note)
                         // 此处不持锁，走自加锁的安全封装（越界夹取 + 异常防护）。
-                        if let failure = self.setCustomExposureSafely(iso: Double(targetISO),
-                                                                     seconds: targetShutter,
+                        if let failure = self.setCustomExposureSafely(iso: Double(resolved.iso),
+                                                                     seconds: resolved.shutter,
                                                                      device: curDevice) {
                             self.lastApplied = AppliedExposure(
                                 iso: Double(curDevice.iso),
@@ -793,20 +799,20 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
                             self.presetWarnings.append(failure)
                         } else {
                             self.lastApplied = AppliedExposure(
-                                iso: Double(targetISO),
-                                shutterSeconds: targetShutter,
+                                iso: Double(resolved.iso),
+                                shutterSeconds: resolved.shutter,
                                 wbKelvin: preset.wbKelvin.value ?? 5500,
                                 evBias: Double(bias),
                                 quality: quality
                             )
-                            self.presetWarnings.append("\(note) \(Int(targetISO))")
+                            self.presetWarnings.append(resolved.note)
                         }
                         self.lastWarnings = self.presetWarnings
                     }
                 }
                 deferredExposureWorkItem = work
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
-                warnings.append("曝光：AE 收敛后锁快门 \(preset.shutter.label ?? String(format: "1/%.0fs", 1/targetShutter))")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+                warnings.append("曝光：AE 收敛后等亮度锁定")
             } else {
                 if device.isExposureModeSupported(.continuousAutoExposure) {
                     device.exposureMode = .continuousAutoExposure
@@ -900,6 +906,38 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         min(max(seconds, caps.shutterMinSeconds), caps.shutterMaxSeconds)
     }
 
+    /// v0.18.0：锁曝光时保持 AE 的等效亮度（取景与成片共用这一个求解器）。
+    /// 同一光圈、同一 EV 补偿下，亮度 ∝ ISO / 快门。AE 收敛给出 (aeISO, aeShutter)，
+    /// 若把快门改成固定值 sFix 而不补偿 ISO，就会「打开亮一下 → 锁上变暗 → 点一下聚焦才恢复」。
+    /// 所以优先把 ISO 补偿到 aeISO * aeShutter / sFix；ISO 触预设/设备边界时，
+    /// 反向放宽快门到能维持目标亮度的最近值（仍守防糊上下限）。
+    private func resolveLockedExposure(sampledISO: Float, sampledShutter: Double,
+                                       preset: Preset, caps: DeviceCapabilities)
+        -> (iso: Float, shutter: Double, note: String) {
+        let sAE = min(max(sampledShutter, caps.shutterMinSeconds), caps.shutterMaxSeconds)
+        let isoAE = Self.clamp(sampledISO, caps.isoMin, caps.isoMax)
+        let isoLoRaw = max(caps.isoMin, preset.iso.minValue.map(Float.init) ?? caps.isoMin)
+        let isoHiRaw = min(caps.isoMax, preset.iso.maxValue.map(Float.init) ?? caps.isoMax)
+        let isoLo = isoLoRaw <= isoHiRaw ? isoLoRaw : caps.isoMin
+        let isoHi = isoLoRaw <= isoHiRaw ? isoHiRaw : caps.isoMax
+        let sFloor = min(max(preset.shutter.minSeconds ?? caps.shutterMinSeconds,
+                             caps.shutterMinSeconds), caps.shutterMaxSeconds)
+        let sCap = min(max(preset.shutter.maxSeconds ?? caps.shutterMaxSeconds,
+                           sFloor), caps.shutterMaxSeconds)
+        let fixedS = min(max(clampShutter(preset.shutter.seconds ?? (1.0 / 200.0), caps: caps),
+                             sFloor), sCap)
+        let needISO = Double(isoAE) * (sAE / max(fixedS, 0.0001))
+        if needISO >= Double(isoLo) && needISO <= Double(isoHi) {
+            let iso = Float(needISO)
+            return (iso, fixedS, "曝光：AE 等亮度锁快门 \(preset.shutter.label ?? String(format: "1/%.0fs", 1 / fixedS)) + ISO \(Int(iso))")
+        }
+        let iso = Float(min(max(needISO, Double(isoLo)), Double(isoHi)))
+        let needS = sAE * (Double(isoAE) / Double(iso))
+        let finalS = min(max(needS, sFloor), sCap)
+        return (iso, finalS,
+                "曝光：ISO \(Int(iso)) 触界，快门 \(String(format: "1/%.0fs", 1 / max(finalS, 0.0001))) 保 AE 等亮度")
+    }
+
     private func cmTime(seconds: Double) -> CMTime {
         CMTimeMakeWithSeconds(seconds, preferredTimescale: 1_000_000)
     }
@@ -983,6 +1021,24 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
             completion()
             return
         }
+        // v0.18.0：预览已经按「等亮度」锁在 .custom 上时，直接沿用这个曝光出片。
+        // 旧版按快门先切回连续 AE 再重新测光，会让成片亮度与取景框不一致。
+        if device.exposureMode == .custom {
+            let curISO = Self.clamp(device.iso, caps.isoMin, caps.isoMax)
+            let curShutter = min(max(CMTimeGetSeconds(device.exposureDuration),
+                                     caps.shutterMinSeconds), caps.shutterMaxSeconds)
+            lastApplied = AppliedExposure(iso: Double(curISO), shutterSeconds: curShutter,
+                                          wbKelvin: preset.wbKelvin.value ?? lastApplied?.wbKelvin ?? 0,
+                                          evBias: preset.evBias + evDelta,
+                                          quality: preset.usesSpeedQuality ? "speed" : "quality")
+            lastExposureLocked = true
+            ExposureProbe.record(phase: "capture-reuse", preset: preset.id,
+                                 aeISO: curISO, aeShutter: curShutter,
+                                 lockedISO: curISO, lockedShutter: curShutter,
+                                 note: "沿用预览已锁定的等亮度曝光")
+            completion()
+            return
+        }
         let bias = Float(preset.evBias + evDelta)
         do {
             try device.lockForConfiguration()
@@ -1021,10 +1077,17 @@ final class CameraService: NSObject, ObservableObject, AVCapturePhotoCaptureDele
         var note: String? = nil
 
         if preset.usesCustomExposure {
-            targetISO = clampISO(sampledISO, preset: preset, caps: caps)
-            targetShutter = clampShutter(preset.shutter.seconds ?? (1.0 / 200.0), caps: caps)
+            let resolved = resolveLockedExposure(sampledISO: sampledISO,
+                                                 sampledShutter: sampledShutter,
+                                                 preset: preset, caps: caps)
+            targetISO = resolved.iso
+            targetShutter = resolved.shutter
             lock = true
-            note = "曝光：采样 ISO \(Int(targetISO)) + 锁快门 \(preset.shutter.label ?? String(format: "1/%.0fs", 1 / targetShutter))"
+            note = resolved.note
+            ExposureProbe.record(phase: "capture", preset: preset.id,
+                                 aeISO: sampledISO, aeShutter: sampledShutter,
+                                 lockedISO: targetISO, lockedShutter: targetShutter,
+                                 note: resolved.note)
         } else if preset.hasBoundedExposure {
             let bounded = Self.boundedExposure(sampledISO: sampledISO, sampledShutter: sampledShutter,
                                                preset: preset, caps: caps)
